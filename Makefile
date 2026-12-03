@@ -2,15 +2,20 @@
 # Project root: /media/1TB-NVMe/MVEX-mplayer/
 
 PHICLANG   ?= phiclang
+KNC_LD     ?= $(HOME)/.local/opt/phiclang/bin/ld.lld
 TCC        ?= tcc
 CARGO      ?= cargo
 
-KNC_CFLAGS := -O3 -mno-x87 -ffreestanding -fno-builtin -fno-stack-protector \
-              -Wall -Wextra -Werror -Icommon -Iknc/runtime -Iknc/asm -Iknc/src -Iknc/vp9
-VP9_CFLAGS := -O3 -mno-x87 -ffreestanding -fno-builtin -fno-stack-protector \
+KNC_CFLAGS := -O3 -fno-pie -mno-x87 -ffreestanding -fno-builtin -fno-stack-protector \
+              -Wall -Wextra -Werror -Icommon -Iknc/runtime -Iknc/asm -Iknc/src -Iknc/vp9 \
+              -Iknc/opus -Iknc/opus/include -Iknc/opus/celt
+VP9_CFLAGS := -O3 -fno-pie -mno-x87 -ffreestanding -fno-builtin -fno-stack-protector \
               -Wall -Wextra -Icommon -Iknc/runtime -Iknc/asm -Iknc/src -Iknc/vp9
+OPUS_CFLAGS := -O3 -fno-pie -mno-x87 -ffreestanding -fno-builtin -fno-stack-protector \
+               -DHAVE_CONFIG_H -Iknc/opus -Iknc/opus/include -Iknc/opus/celt -Iknc/runtime -Icommon \
+               -Wno-unused-parameter -Wno-sign-compare -Wno-unused-function -Wno-unused-variable
 KNC_AFLAGS := -mno-x87
-KNC_LDFLAGS := -nostdlib -static -Wl,--build-id=none
+KNC_LDFLAGS := -nostdlib -static -no-pie -Wl,--build-id=none
 
 KNC_ASM_SRCS := knc/runtime/knc_rt.S \
                 knc/asm/mvex_mem.S \
@@ -47,9 +52,12 @@ VP9_C_SRCS   := knc/vp9/vp9.c \
                 knc/vp9/vp9_subpel_table.c \
                 knc/vp9/vp9_loopfilter.c
 
+OPUS_C_SRCS  := $(wildcard knc/opus/celt/*.c)
+
 KNC_ASM_OBJS := $(patsubst %.S,build/%.o,$(notdir $(KNC_ASM_SRCS)))
 KNC_C_OBJS   := $(patsubst %.c,build/%_c.o,$(notdir $(KNC_C_SRCS)))
 VP9_C_OBJS   := $(patsubst %.c,build/%_vp9.o,$(notdir $(VP9_C_SRCS)))
+OPUS_C_OBJS  := $(patsubst %.c,build/%_opus.o,$(notdir $(OPUS_C_SRCS)))
 
 .PHONY: all knc audit ui deploy clean
 
@@ -109,8 +117,12 @@ build/%_vp9.o: knc/vp9/%.c
 	@mkdir -p build
 	$(PHICLANG) $(VP9_CFLAGS) -c $< -o $@
 
-build/mvex-mplayer-knc: $(KNC_ASM_OBJS) $(KNC_C_OBJS) $(VP9_C_OBJS)
-	$(PHICLANG) $(KNC_LDFLAGS) $^ -o $@
+build/%_opus.o: knc/opus/celt/%.c
+	@mkdir -p build
+	$(PHICLANG) $(OPUS_CFLAGS) -c $< -o $@
+
+build/mvex-mplayer-knc: $(KNC_ASM_OBJS) $(KNC_C_OBJS) $(VP9_C_OBJS) $(OPUS_C_OBJS)
+	$(KNC_LD) -static --build-id=none $^ -o $@
 	@ls -lh $@
 
 knc: build/mvex-mplayer-knc

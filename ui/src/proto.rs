@@ -39,6 +39,7 @@ pub const MVEX_STATE_PLAYING: u32 = 3;
 pub const MVEX_STATE_PAUSED: u32 = 4;
 pub const MVEX_STATE_EOF: u32 = 5;
 pub const MVEX_STATE_ERROR: u32 = 6;
+pub const MVEX_STATE_BUFFERING: u32 = 7;
 
 pub const MVEX_EQ_BANDS: usize = 8;
 

@@ -87,7 +87,7 @@ int mvex_decode_video_frame(struct mvex_media_ctx *ctx, uint32_t frame_idx,
 /* WebM EBML Demuxer (demux_webm.c) */
 int mvex_webm_parse(struct mvex_media_ctx *ctx);
 
-/* Decoupled 16-Core Multi-GOP + 4-Tile Parallel Async VP9 Decoder (dec_webm_vp9.c) */
+/* Decoupled 10 x 4-Core Parallel Team Async VP9 Decoder (dec_webm_vp9.c) */
 void     mvex_vp9_boot_workers(void);
 void     mvex_vp9_shutdown_workers(void);
 int      mvex_vp9_init(struct mvex_media_ctx *ctx);
@@ -95,6 +95,7 @@ void     mvex_vp9_start(struct mvex_media_ctx *ctx);
 void     mvex_vp9_stop(void);
 void     mvex_vp9_set_playhead(struct mvex_media_ctx *ctx, uint32_t frame_idx);
 int      mvex_vp9_wait_frame(uint32_t frame_idx, uint64_t timeout_us);
+uint32_t mvex_vp9_contiguous_ready(uint32_t from_frame, uint32_t max_check);
 int      mvex_vp9_get_rgba(struct mvex_media_ctx *ctx, uint32_t frame_idx,
                            const struct mvex_video_fx_vec *fx, uint64_t *out_mvex_ops,
                            uint32_t *out_actual_frame);

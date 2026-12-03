@@ -1,14 +1,14 @@
 /*
- * dec_webm_vp9.c -- Decoupled 16-Core Asynchronous Multi-GOP + 4-Tile Parallel
- *                   VP9 Profile 0 Decoder + 7.8 GiB GDDR5 Rolling YUV420 Ring
+ * dec_webm_vp9.c -- 10 x 4-Core Parallel Team Asynchronous VP9 Profile 0 Decoder
+ *                   + 10.4 GiB GDDR5 Rolling YUV420 Ring (3,400 Frames = 56.6s @ 60fps!)
  *                   + 512-bit MVEX YUV420->RGBA Presentation Engine.
  *
  * Physical Core Allocation on the 61-core Intel Xeon Phi 7120A:
- *   - Core  0      : Main command/audio/pacing loop (NEVER blocks on VP9 decode!)
- *   - Cores 1..16  : 32-thread 512-bit MVEX presentation pool (YUV->RGBA, FX, Scale, Viz)
- *   - Core  17     : VP9 Worker 0 (Active-GOP 4-tile leader)
- *   - Cores 18..32 : VP9 Workers 1..15 (Lookahead Multi-GOP parallel wave into GDDR5!)
- *   - Cores 33..35 : 3 dedicated VP9 tile helper threads (join Worker 0 for 4-tile parallel!)
+ *   - Core  0      : Main non-blocking command / Opus-CELT audio / 60.0 FPS pacing loop
+ *   - Cores 1..12  : 24-thread 512-bit MVEX presentation pool (YUV420->RGBA, FX, Scale, Viz)
+ *   - Cores 13..52 : 10 independent 4-core VP9 GOP teams (40 physical cores!):
+ *                    Every lookahead GOP runs BOTH 4-tile parallel decode AND
+ *                    4-thread parallel vertical/horizontal loop filtering simultaneously!
  *
  * ZERO x87, ZERO host CPU decode, ZERO libc.
  */
@@ -24,18 +24,17 @@
 #include "vp9_intertile.h"
 #include "vp9_loopfilter.h"
 
-#define VP9_BG_WORKERS     16U
-#define VP9_TILE_HELPERS   3U
-#define VP9_LOOKAHEAD_GOPS 8U    /* 8 x 300 = 2,400 frames <= 2,560 ring slots! */
-#define VP9_YUV_RING_SLOTS 2560U /* 2,560 x 3.13 MiB = ~7.8 GiB GDDR5 (~42.6s @ 60fps!) */
+#define VP9_NUM_TEAMS      10U   /* 10 concurrent GOP teams */
+#define VP9_HELPERS_PER_TM 3U    /* 3 helpers + 1 leader = 4 cores per GOP team (40 cores total!) */
+#define VP9_LOOKAHEAD_GOPS 10U   /* 10 x 300 = 3,000 frames <= 3,400 ring slots! */
+#define VP9_YUV_RING_SLOTS 3400U /* 3,400 x 3.13 MiB = ~10.39 GiB GDDR5 (~56.6s @ 60fps!) */
 
-/* One self-contained VP9 GOP decoder context (~34 MiB in GDDR5) */
+/* One self-contained 4-core VP9 GOP decoder context (~35 MiB in GDDR5) */
 struct vp9_gop_ctx {
     struct hvr_vp9_coeff_model   coeff[4];
     struct hvr_vp9_noncoef_model noncoef[4];
     struct hvr_vp9_coeff_model   work_coeff;
     struct hvr_vp9_noncoef_model work_noncoef;
-    /* Extra per-tile models used exclusively by Worker 0's 4-tile parallel team */
     struct hvr_vp9_coeff_model   tile_coeff[4];
     struct hvr_vp9_noncoef_model tile_noncoef[4];
     struct hvr_vp9_loop_state    loop;
@@ -48,7 +47,7 @@ struct vp9_gop_ctx {
     int                          prev_show;
 };
 
-/* One slot in the 2,560-frame GDDR5 YUV420 decoded frame ring */
+/* One slot in the 3,400-frame GDDR5 YUV420 decoded frame ring */
 struct vp9_yuv_slot {
     volatile int64_t frame_tag;  /* >=0: frame index resident & ready; -1: empty */
     uint8_t         *y;
@@ -56,12 +55,15 @@ struct vp9_yuv_slot {
     uint8_t         *v;
 };
 
-/* Dedicated 4-tile parallel dispatch mailbox for Worker 0 + 3 Tile Helpers */
-struct vp9_tile_dispatch {
+/* Private 4-thread dispatch mailbox per GOP team (ZERO cross-team contention!) */
+struct vp9_team_disp {
     volatile uint32_t epoch;
     volatile uint32_t done;
     volatile uint32_t shutdown;
-    volatile int32_t  tile_rc[4];
+    uint32_t          job_kind; /* 1 = 4-tile decode, 2 = 4-slice loop filter */
+    uint32_t          lf_pass;  /* 0 = vertical rows, 1 = horizontal cols */
+    uint32_t          lf_total; /* total superblock rows or cols */
+    volatile int32_t  rc[4];
     struct vp9_gop_ctx *gc;
     const uint8_t      *data;
     const struct hvr_vp9_frame_span *tiles;
@@ -78,8 +80,12 @@ struct vp9_tile_dispatch {
     uint32_t            tile_count;
 } __attribute__((aligned(64)));
 
+struct vp9_helper_arg {
+    uint32_t team_id;
+    uint32_t helper_idx; /* 0, 1, 2 -> lane 1, 2, 3 */
+};
+
 struct vp9_engine {
-    /* Persistent thread control (survives across media reloads) */
     uint32_t            workers_booted;
     volatile uint32_t   workers_shutdown;
     volatile uint32_t   start_epoch;
@@ -87,12 +93,11 @@ struct vp9_engine {
     volatile uint32_t   active_bg;
     volatile uint32_t   playhead_frame;
 
-    /* Per-media state (allocated in media VRAM) */
     uint32_t            ready;
     struct mvex_media_ctx *media_ctx;
     uint32_t            w;
     uint32_t            h;
-    uint32_t            pad_w;       /* padded to 64px for VP9 superblocks */
+    uint32_t            pad_w;
     uint32_t            pad_h;
     size_t              y_bytes;
     size_t              uv_bytes;
@@ -105,10 +110,10 @@ struct vp9_engine {
     uint32_t            num_gops;
 };
 
-static struct vp9_engine        g_vp9;
-static struct vp9_tile_dispatch g_tile_disp;
-static uint32_t                 g_bg_ids[VP9_BG_WORKERS];
-static uint32_t                 g_tile_ids[VP9_TILE_HELPERS];
+static struct vp9_engine      g_vp9;
+static struct vp9_team_disp   g_team_disp[VP9_NUM_TEAMS];
+static uint32_t               g_team_ids[VP9_NUM_TEAMS];
+static struct vp9_helper_arg  g_helper_args[VP9_NUM_TEAMS][VP9_HELPERS_PER_TM];
 
 static void pin_thread_to_core(uint32_t phys_core) {
     uint64_t cpuset[4] = {0, 0, 0, 0};
@@ -147,64 +152,100 @@ static void vp9_reset_gop_ctx(struct vp9_gop_ctx *gc) {
     gc->prev_show = 0;
 }
 
-static int run_one_tile(struct vp9_tile_dispatch *d, uint32_t t) {
-    unsigned x0 = (unsigned)(((g_vp9.pad_w / 64U) * t / d->tile_count) * 64U);
-    unsigned x1 = (unsigned)(((g_vp9.pad_w / 64U) * (t + 1U) / d->tile_count) * 64U);
-    if (d->is_inter) {
-        struct hvr_intertile_result r;
-        return hvr_vp9_intertile_model(d->data + d->tiles[t].offset, d->tiles[t].size,
-                                       d->ih, d->tx_mode, x0, x1,
-                                       d->planes, d->refs, d->strides, &r,
-                                       &d->gc->tile_coeff[t], &d->gc->tile_noncoef[t],
-                                       d->ref_mode, &d->cur_grid, d->prev_grid);
-    } else {
-        struct hvr_keytile_result r;
-        return hvr_vp9_keytile_model(d->data + d->tiles[t].offset, d->tiles[t].size,
-                                     d->kh, d->tx_mode, x0, x1,
-                                     d->planes, d->strides, &r,
-                                     &d->gc->tile_coeff[t], &d->cur_grid);
+static int run_team_lane(struct vp9_team_disp *d, uint32_t lane) {
+    if (d->job_kind == 1U) {
+        if (lane >= d->tile_count) return 0;
+        unsigned x0 = (unsigned)(((g_vp9.pad_w / 64U) * lane / d->tile_count) * 64U);
+        unsigned x1 = (unsigned)(((g_vp9.pad_w / 64U) * (lane + 1U) / d->tile_count) * 64U);
+        if (d->is_inter) {
+            struct hvr_intertile_result r;
+            return hvr_vp9_intertile_model(d->data + d->tiles[lane].offset, d->tiles[lane].size,
+                                           d->ih, d->tx_mode, x0, x1,
+                                           d->planes, d->refs, d->strides, &r,
+                                           &d->gc->tile_coeff[lane], &d->gc->tile_noncoef[lane],
+                                           d->ref_mode, &d->cur_grid, d->prev_grid);
+        } else {
+            struct hvr_keytile_result r;
+            return hvr_vp9_keytile_model(d->data + d->tiles[lane].offset, d->tiles[lane].size,
+                                         d->kh, d->tx_mode, x0, x1,
+                                         d->planes, d->strides, &r,
+                                         &d->gc->tile_coeff[lane], &d->cur_grid);
+        }
+    } else if (d->job_kind == 2U) {
+        uint32_t tot = d->lf_total;
+        uint32_t s0  = (tot * lane) / 4U;
+        uint32_t s1  = (tot * (lane + 1U)) / 4U;
+        if (s0 >= s1) return 0;
+        return hvr_vp9_loop_filter_slice(d->planes, d->strides, d->kh, &d->gc->loop,
+                                         &d->cur_grid, d->lf_pass, s0, s1);
+    }
+    return 0;
+}
+
+/* Dispatch a 4-way parallel job to this team's 3 helpers + execute lane 0 on leader */
+static void team_dispatch_and_join(struct vp9_team_disp *d) {
+    d->rc[0] = d->rc[1] = d->rc[2] = d->rc[3] = 0;
+    __atomic_store_n(&d->done, 0U, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&d->epoch, 1U, __ATOMIC_RELEASE);
+    knc_sys_futex(&d->epoch, KNC_FUTEX_WAKE | KNC_FUTEX_PRIVATE_FLAG,
+                  VP9_HELPERS_PER_TM, (const struct knc_timespec *)0);
+
+    d->rc[0] = run_team_lane(d, 0U);
+
+    for (;;) {
+        uint32_t done = __atomic_load_n(&d->done, __ATOMIC_ACQUIRE);
+        if (done >= VP9_HELPERS_PER_TM) break;
+        int spins = 0;
+        while (spins < 800 && __atomic_load_n(&d->done, __ATOMIC_ACQUIRE) < VP9_HELPERS_PER_TM) {
+            __asm__ volatile("nop" ::: "memory");
+            spins++;
+        }
+        done = __atomic_load_n(&d->done, __ATOMIC_ACQUIRE);
+        if (done >= VP9_HELPERS_PER_TM) break;
+        knc_sys_futex(&d->done, KNC_FUTEX_WAIT | KNC_FUTEX_PRIVATE_FLAG,
+                      done, (const struct knc_timespec *)0);
     }
 }
 
-/* Dedicated tile helper thread (t = 1, 2, 3) for Worker 0's 4-tile parallel decode */
-static void vp9_tile_helper_entry(void *arg) {
-    uint32_t hid = *(uint32_t *)arg; /* 0, 1, 2 -> tile 1, 2, 3 */
-    pin_thread_to_core(33U + hid);
+/* Dedicated team helper thread (3 per team x 10 teams = 30 threads) */
+static void vp9_team_helper_entry(void *arg) {
+    struct vp9_helper_arg *ha = (struct vp9_helper_arg *)arg;
+    uint32_t tm = ha->team_id;
+    uint32_t hi = ha->helper_idx;
+    pin_thread_to_core(13U + tm * 4U + 1U + hi);
 
+    struct vp9_team_disp *d = &g_team_disp[tm];
     uint32_t seen_ep = 0;
     for (;;) {
-        uint32_t ep = __atomic_load_n(&g_tile_disp.epoch, __ATOMIC_ACQUIRE);
+        uint32_t ep = __atomic_load_n(&d->epoch, __ATOMIC_ACQUIRE);
         while (ep == seen_ep) {
-            if (__atomic_load_n(&g_tile_disp.shutdown, __ATOMIC_ACQUIRE)) {
+            if (__atomic_load_n(&d->shutdown, __ATOMIC_ACQUIRE)) {
                 knc_sys_exit_thread(0);
             }
-            knc_sys_futex(&g_tile_disp.epoch, KNC_FUTEX_WAIT | KNC_FUTEX_PRIVATE_FLAG,
+            knc_sys_futex(&d->epoch, KNC_FUTEX_WAIT | KNC_FUTEX_PRIVATE_FLAG,
                           seen_ep, (const struct knc_timespec *)0);
-            ep = __atomic_load_n(&g_tile_disp.epoch, __ATOMIC_ACQUIRE);
+            ep = __atomic_load_n(&d->epoch, __ATOMIC_ACQUIRE);
         }
         seen_ep = ep;
-        if (__atomic_load_n(&g_tile_disp.shutdown, __ATOMIC_ACQUIRE)) {
+        if (__atomic_load_n(&d->shutdown, __ATOMIC_ACQUIRE)) {
             knc_sys_exit_thread(0);
         }
 
-        uint32_t t = hid + 1U;
-        int rc = 0;
-        if (t < g_tile_disp.tile_count) {
-            rc = run_one_tile(&g_tile_disp, t);
-        }
-        g_tile_disp.tile_rc[t] = rc;
+        uint32_t lane = hi + 1U;
+        d->rc[lane] = run_team_lane(d, lane);
 
-        uint32_t done = __atomic_add_fetch(&g_tile_disp.done, 1U, __ATOMIC_RELEASE);
-        if (done >= VP9_TILE_HELPERS) {
-            knc_sys_futex(&g_tile_disp.done, KNC_FUTEX_WAKE | KNC_FUTEX_PRIVATE_FLAG,
+        uint32_t done = __atomic_add_fetch(&d->done, 1U, __ATOMIC_RELEASE);
+        if (done >= VP9_HELPERS_PER_TM) {
+            knc_sys_futex(&d->done, KNC_FUTEX_WAKE | KNC_FUTEX_PRIVATE_FLAG,
                           1U, (const struct knc_timespec *)0);
         }
     }
 }
 
-/* Decode one raw VP9 frame (single sub-frame from a superframe or packet) inside `gc` */
-static int vp9_decode_subframe(struct vp9_gop_ctx *gc, const uint8_t *data, size_t size,
-                               int use_4tile, int *out_visible_ref_slot) {
+/* Decode one raw VP9 subframe using all 4 cores of team `tm` (4-tile + 4-slice loop filter!) */
+static int vp9_decode_subframe_team(uint32_t tm, struct vp9_gop_ctx *gc,
+                                    const uint8_t *data, size_t size,
+                                    int *out_visible_ref_slot) {
     *out_visible_ref_slot = -1;
     struct hvr_vp9_prefix pfx;
     if (hvr_vp9_prefix(data, size, &pfx) != 0) return -1;
@@ -276,71 +317,43 @@ static int vp9_decode_subframe(struct vp9_gop_ctx *gc, const uint8_t *data, size
     const struct hvr_vp9_motion_grid *pm =
         (gc->prev_show && !kh.frame.error_resilient) ? &prev_grid : (const struct hvr_vp9_motion_grid *)0;
 
-    if (use_4tile && tile_count >= 2 && tile_count <= 4) {
-        /* 4-core simultaneous VP9 tile decode + exact probability count merge! */
+    struct vp9_team_disp *d = &g_team_disp[tm];
+    d->gc        = gc;
+    d->data      = data;
+    d->tiles     = tiles;
+    d->kh        = &kh;
+    d->ih        = &ih;
+    for (int p = 0; p < 3; p++) {
+        d->planes[p]  = planes[p];
+        d->strides[p] = strides[p];
+        for (int q = 0; q < 3; q++) d->refs[q][p] = pfx.is_inter ? refs[q][p] : (const uint8_t *)0;
+    }
+    d->cur_grid   = cur_grid;
+    d->prev_grid  = pm;
+    d->is_inter   = (uint32_t)pfx.is_inter;
+    d->tx_mode    = tx_mode;
+    d->ref_mode   = ref_mode;
+    d->tile_count = (uint32_t)tile_count;
+
+    /* Stage 1: 4-Core Parallel VP9 Tile Decode */
+    if (tile_count >= 2 && tile_count <= 4) {
         for (size_t t = 0; t < tile_count; t++) {
             gc->tile_coeff[t] = gc->work_coeff;
             if (pfx.is_inter) gc->tile_noncoef[t] = gc->work_noncoef;
         }
-        g_tile_disp.gc         = gc;
-        g_tile_disp.data       = data;
-        g_tile_disp.tiles      = tiles;
-        g_tile_disp.kh         = &kh;
-        g_tile_disp.ih         = &ih;
-        for (int p = 0; p < 3; p++) {
-            g_tile_disp.planes[p]  = planes[p];
-            g_tile_disp.strides[p] = strides[p];
-            for (int q = 0; q < 3; q++) g_tile_disp.refs[q][p] = pfx.is_inter ? refs[q][p] : (const uint8_t *)0;
-        }
-        g_tile_disp.cur_grid   = cur_grid;
-        g_tile_disp.prev_grid  = pm;
-        g_tile_disp.is_inter   = (uint32_t)pfx.is_inter;
-        g_tile_disp.tx_mode    = tx_mode;
-        g_tile_disp.ref_mode   = ref_mode;
-        g_tile_disp.tile_count = (uint32_t)tile_count;
-        g_tile_disp.tile_rc[0] = 0;
-        g_tile_disp.tile_rc[1] = 0;
-        g_tile_disp.tile_rc[2] = 0;
-        g_tile_disp.tile_rc[3] = 0;
-
-        __atomic_store_n(&g_tile_disp.done, 0U, __ATOMIC_RELAXED);
-        __atomic_add_fetch(&g_tile_disp.epoch, 1U, __ATOMIC_RELEASE);
-        knc_sys_futex(&g_tile_disp.epoch, KNC_FUTEX_WAKE | KNC_FUTEX_PRIVATE_FLAG,
-                      VP9_TILE_HELPERS, (const struct knc_timespec *)0);
-
-        /* Leader decodes tile 0 concurrently with helpers decoding tiles 1, 2, 3 */
-        g_tile_disp.tile_rc[0] = run_one_tile(&g_tile_disp, 0U);
-
-        for (;;) {
-            uint32_t done = __atomic_load_n(&g_tile_disp.done, __ATOMIC_ACQUIRE);
-            if (done >= VP9_TILE_HELPERS) break;
-            int spins = 0;
-            while (spins < 1000 &&
-                   __atomic_load_n(&g_tile_disp.done, __ATOMIC_ACQUIRE) < VP9_TILE_HELPERS) {
-                __asm__ volatile("nop" ::: "memory");
-                spins++;
-            }
-            done = __atomic_load_n(&g_tile_disp.done, __ATOMIC_ACQUIRE);
-            if (done >= VP9_TILE_HELPERS) break;
-            knc_sys_futex(&g_tile_disp.done, KNC_FUTEX_WAIT | KNC_FUTEX_PRIVATE_FLAG,
-                          done, (const struct knc_timespec *)0);
-        }
-
+        d->job_kind = 1U;
+        team_dispatch_and_join(d);
         for (size_t t = 0; t < tile_count; t++) {
-            if (g_tile_disp.tile_rc[t] != 0) return -1;
+            if (d->rc[t] != 0) return -1;
         }
-        /* Merge tile 0..tile_count-1 symbol counts back into work_coeff / work_noncoef */
         gc->work_coeff = gc->tile_coeff[0];
         if (pfx.is_inter) gc->work_noncoef = gc->tile_noncoef[0];
         for (size_t t = 1; t < tile_count; t++) {
             hvr_vp9_coeff_model_merge_counts(&gc->work_coeff, &gc->tile_coeff[t]);
-            if (pfx.is_inter) {
-                hvr_vp9_noncoef_merge_counts(&gc->work_noncoef, &gc->tile_noncoef[t]);
-            }
+            if (pfx.is_inter) hvr_vp9_noncoef_merge_counts(&gc->work_noncoef, &gc->tile_noncoef[t]);
         }
     } else {
         for (size_t t = 0; t < tile_count; t++) {
-            if (__atomic_load_n(&g_vp9.stop_req, __ATOMIC_ACQUIRE)) return -2;
             unsigned x0 = (unsigned)(((g_vp9.pad_w / 64U) * t / tile_count) * 64U);
             unsigned x1 = (unsigned)(((g_vp9.pad_w / 64U) * (t + 1U) / tile_count) * 64U);
             if (pfx.is_inter) {
@@ -348,21 +361,27 @@ static int vp9_decode_subframe(struct vp9_gop_ctx *gc, const uint8_t *data, size
                 if (hvr_vp9_intertile_model(data + tiles[t].offset, tiles[t].size, &ih,
                                             tx_mode, x0, x1, planes, refs, strides, &r,
                                             &gc->work_coeff, &gc->work_noncoef, ref_mode,
-                                            &cur_grid, pm) != 0) {
-                    return -1;
-                }
+                                            &cur_grid, pm) != 0) return -1;
             } else {
                 struct hvr_keytile_result r;
                 if (hvr_vp9_keytile_model(data + tiles[t].offset, tiles[t].size, &kh,
                                           tx_mode, x0, x1, planes, strides, &r,
-                                          &gc->work_coeff, &cur_grid) != 0) {
-                    return -1;
-                }
+                                          &gc->work_coeff, &cur_grid) != 0) return -1;
             }
         }
     }
 
-    hvr_vp9_loop_filter(planes, strides, &kh, &gc->loop, &cur_grid);
+    /* Stage 2: 4-Core Parallel Vertical & Horizontal VP9 Loop Filter! */
+    if (kh.loop_filter_level > 0) {
+        d->job_kind = 2U;
+        d->lf_pass  = 0U;
+        d->lf_total = (mh + 7U) / 8U; /* superblock rows */
+        team_dispatch_and_join(d);
+
+        d->lf_pass  = 1U;
+        d->lf_total = (mw + 7U) / 8U; /* superblock cols */
+        team_dispatch_and_join(d);
+    }
 
     if (!kh.frame.error_resilient && !kh.parallel_mode) {
         hvr_vp9_coeff_model_adapt(&gc->work_coeff, pfx.is_inter && gc->last_key);
@@ -396,12 +415,11 @@ static uint32_t find_gop_for_frame(const struct mvex_media_ctx *ctx, uint32_t fr
     return 0;
 }
 
-/* Decode an entire VP9 GOP asynchronously into the 7.8 GiB GDDR5 ring! */
-static void vp9_worker_decode_gop(struct mvex_media_ctx *ctx, uint32_t wid, uint32_t gop_id) {
-    struct vp9_gop_ctx *gc = &g_vp9.ctxs[wid];
+/* Decode an entire VP9 GOP asynchronously using all 4 cores of team `tm` */
+static void vp9_team_decode_gop(struct mvex_media_ctx *ctx, uint32_t tm, uint32_t gop_id) {
+    struct vp9_gop_ctx *gc = &g_vp9.ctxs[tm];
     uint32_t start = ctx->gops[gop_id].start_frame;
     uint32_t end   = ctx->gops[gop_id].end_frame;
-    int use_4tile  = (wid == 0U) ? 1 : 0;
 
     vp9_reset_gop_ctx(gc);
 
@@ -411,7 +429,6 @@ static void vp9_worker_decode_gop(struct mvex_media_ctx *ctx, uint32_t wid, uint
             return;
         }
 
-        /* Abort stale GOP if user seeked far away from our window */
         uint32_t ph = __atomic_load_n(&g_vp9.playhead_frame, __ATOMIC_ACQUIRE);
         uint32_t ph_gop = find_gop_for_frame(ctx, ph);
         if (gop_id + 1U < ph_gop || gop_id >= ph_gop + VP9_LOOKAHEAD_GOPS) {
@@ -419,7 +436,7 @@ static void vp9_worker_decode_gop(struct mvex_media_ctx *ctx, uint32_t wid, uint
             return;
         }
 
-        /* Ring-overwrite protection: never overwrite frames ahead of the playhead window */
+        /* Ring protection: never overwrite frames still ahead of playhead! */
         while (!__atomic_load_n(&g_vp9.stop_req, __ATOMIC_ACQUIRE)) {
             uint32_t cur_ph = __atomic_load_n(&g_vp9.playhead_frame, __ATOMIC_ACQUIRE);
             if (f < cur_ph + g_vp9.num_slots - 128U) break;
@@ -438,15 +455,15 @@ static void vp9_worker_decode_gop(struct mvex_media_ctx *ctx, uint32_t wid, uint
         if (hvr_vp9_split(pkt, ref->size, &sf) == 0 && sf.count > 0) {
             for (unsigned k = 0; k < sf.count; k++) {
                 int s = -1;
-                if (vp9_decode_subframe(gc, pkt + sf.frames[k].offset, sf.frames[k].size,
-                                        use_4tile, &s) != 0) {
+                if (vp9_decode_subframe_team(tm, gc, pkt + sf.frames[k].offset,
+                                             sf.frames[k].size, &s) != 0) {
                     __atomic_store_n(&g_vp9.gop_state[gop_id], 0U, __ATOMIC_RELEASE);
                     return;
                 }
                 if (s >= 0) vis_slot = s;
             }
         } else {
-            if (vp9_decode_subframe(gc, pkt, ref->size, use_4tile, &vis_slot) != 0) {
+            if (vp9_decode_subframe_team(tm, gc, pkt, ref->size, &vis_slot) != 0) {
                 __atomic_store_n(&g_vp9.gop_state[gop_id], 0U, __ATOMIC_RELEASE);
                 return;
             }
@@ -462,10 +479,10 @@ static void vp9_worker_decode_gop(struct mvex_media_ctx *ctx, uint32_t wid, uint
     __atomic_store_n(&g_vp9.gop_state[gop_id], 2U, __ATOMIC_RELEASE);
 }
 
-/* Persistent background VP9 GOP worker (16 cores: 17..32) */
-static void vp9_bg_worker_entry(void *arg) {
-    uint32_t wid = *(uint32_t *)arg;
-    pin_thread_to_core(17U + wid);
+/* Persistent VP9 GOP Team Leader (10 leaders on cores 13, 17, 21, ..., 49) */
+static void vp9_team_leader_entry(void *arg) {
+    uint32_t tm = *(uint32_t *)arg;
+    pin_thread_to_core(13U + tm * 4U);
 
     uint32_t seen_ep = 0;
     for (;;) {
@@ -487,42 +504,33 @@ static void vp9_bg_worker_entry(void *arg) {
         struct mvex_media_ctx *ctx = g_vp9.media_ctx;
 
         while (!__atomic_load_n(&g_vp9.stop_req, __ATOMIC_ACQUIRE) &&
-               wid < g_vp9.num_ctxs && ctx && g_vp9.ready) {
+               tm < g_vp9.num_ctxs && ctx && g_vp9.ready) {
             uint32_t ph     = __atomic_load_n(&g_vp9.playhead_frame, __ATOMIC_ACQUIRE);
             uint32_t ph_gop = find_gop_for_frame(ctx, ph);
             uint32_t g_end  = ph_gop + VP9_LOOKAHEAD_GOPS;
             if (g_end > ctx->num_gops) g_end = ctx->num_gops;
 
-            /* Worker 0 always tries ph_gop FIRST (so active GOP gets 4-tile parallel speed!),
-             * while Workers 1..15 start at ph_gop + 1 if ph_gop hasn't been claimed yet. */
-            uint32_t first_try = (wid == 0U) ? ph_gop : (ph_gop + 1U);
-            if (first_try >= g_end) first_try = ph_gop;
-
             int32_t claimed = -1;
-            for (uint32_t pass = 0; pass < 2 && claimed < 0; pass++) {
-                uint32_t g0 = (pass == 0) ? first_try : ph_gop;
-                for (uint32_t g = g0; g < g_end; g++) {
-                    /* Verify if a supposedly-decoded GOP got evicted from ring */
-                    uint8_t st = __atomic_load_n(&g_vp9.gop_state[g], __ATOMIC_ACQUIRE);
-                    if (st == 2U) {
-                        uint32_t sf = ctx->gops[g].start_frame;
-                        if (__atomic_load_n(&g_vp9.slots[sf % g_vp9.num_slots].frame_tag, __ATOMIC_ACQUIRE) != (int64_t)sf) {
-                            uint8_t exp2 = 2U;
-                            __atomic_compare_exchange_n(&g_vp9.gop_state[g], &exp2, 0U,
-                                                        0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
-                        }
+            for (uint32_t g = ph_gop; g < g_end; g++) {
+                uint8_t st = __atomic_load_n(&g_vp9.gop_state[g], __ATOMIC_ACQUIRE);
+                if (st == 2U) {
+                    uint32_t sf = ctx->gops[g].start_frame;
+                    if (__atomic_load_n(&g_vp9.slots[sf % g_vp9.num_slots].frame_tag, __ATOMIC_ACQUIRE) != (int64_t)sf) {
+                        uint8_t exp2 = 2U;
+                        __atomic_compare_exchange_n(&g_vp9.gop_state[g], &exp2, 0U,
+                                                    0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
                     }
-                    uint8_t expected = 0U;
-                    if (__atomic_compare_exchange_n(&g_vp9.gop_state[g], &expected, 1U,
-                                                    0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-                        claimed = (int32_t)g;
-                        break;
-                    }
+                }
+                uint8_t expected = 0U;
+                if (__atomic_compare_exchange_n(&g_vp9.gop_state[g], &expected, 1U,
+                                                0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                    claimed = (int32_t)g;
+                    break;
                 }
             }
 
             if (claimed >= 0) {
-                vp9_worker_decode_gop(ctx, wid, (uint32_t)claimed);
+                vp9_team_decode_gop(ctx, tm, (uint32_t)claimed);
             } else {
                 knc_sleep_us(4000);
             }
@@ -539,21 +547,22 @@ static void vp9_bg_worker_entry(void *arg) {
 void mvex_vp9_boot_workers(void) {
     if (g_vp9.workers_booted) return;
     knc_memzero(&g_vp9, sizeof(g_vp9));
-    knc_memzero(&g_tile_disp, sizeof(g_tile_disp));
+    knc_memzero(g_team_disp, sizeof(g_team_disp));
     g_vp9.stop_req = 1U;
 
     const size_t stack_sz = 256U * 1024U;
-    for (uint32_t i = 0; i < VP9_TILE_HELPERS; i++) {
-        uint8_t *stk = (uint8_t *)knc_vram_alloc_perm(stack_sz);
-        if (!stk) return;
-        g_tile_ids[i] = i;
-        knc_sys_clone_thread(vp9_tile_helper_entry, stk + stack_sz, &g_tile_ids[i]);
-    }
-    for (uint32_t i = 0; i < VP9_BG_WORKERS; i++) {
-        uint8_t *stk = (uint8_t *)knc_vram_alloc_perm(stack_sz);
-        if (!stk) return;
-        g_bg_ids[i] = i;
-        knc_sys_clone_thread(vp9_bg_worker_entry, stk + stack_sz, &g_bg_ids[i]);
+    for (uint32_t tm = 0; tm < VP9_NUM_TEAMS; tm++) {
+        for (uint32_t hi = 0; hi < VP9_HELPERS_PER_TM; hi++) {
+            uint8_t *stk = (uint8_t *)knc_vram_alloc_perm(stack_sz);
+            if (!stk) return;
+            g_helper_args[tm][hi].team_id    = tm;
+            g_helper_args[tm][hi].helper_idx = hi;
+            knc_sys_clone_thread(vp9_team_helper_entry, stk + stack_sz, &g_helper_args[tm][hi]);
+        }
+        uint8_t *lstk = (uint8_t *)knc_vram_alloc_perm(stack_sz);
+        if (!lstk) return;
+        g_team_ids[tm] = tm;
+        knc_sys_clone_thread(vp9_team_leader_entry, lstk + stack_sz, &g_team_ids[tm]);
     }
     g_vp9.workers_booted = 1U;
 }
@@ -564,12 +573,14 @@ void mvex_vp9_shutdown_workers(void) {
     __atomic_store_n(&g_vp9.workers_shutdown, 1U, __ATOMIC_RELEASE);
     __atomic_add_fetch(&g_vp9.start_epoch, 1U, __ATOMIC_RELEASE);
     knc_sys_futex(&g_vp9.start_epoch, KNC_FUTEX_WAKE | KNC_FUTEX_PRIVATE_FLAG,
-                  VP9_BG_WORKERS, (const struct knc_timespec *)0);
+                  VP9_NUM_TEAMS, (const struct knc_timespec *)0);
 
-    __atomic_store_n(&g_tile_disp.shutdown, 1U, __ATOMIC_RELEASE);
-    __atomic_add_fetch(&g_tile_disp.epoch, 1U, __ATOMIC_RELEASE);
-    knc_sys_futex(&g_tile_disp.epoch, KNC_FUTEX_WAKE | KNC_FUTEX_PRIVATE_FLAG,
-                  VP9_TILE_HELPERS, (const struct knc_timespec *)0);
+    for (uint32_t tm = 0; tm < VP9_NUM_TEAMS; tm++) {
+        __atomic_store_n(&g_team_disp[tm].shutdown, 1U, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&g_team_disp[tm].epoch, 1U, __ATOMIC_RELEASE);
+        knc_sys_futex(&g_team_disp[tm].epoch, KNC_FUTEX_WAKE | KNC_FUTEX_PRIVATE_FLAG,
+                      VP9_HELPERS_PER_TM, (const struct knc_timespec *)0);
+    }
     knc_sleep_us(30000);
 }
 
@@ -606,8 +617,7 @@ int mvex_vp9_init(struct mvex_media_ctx *ctx) {
     g_vp9.num_gops    = ctx->num_gops;
     __atomic_store_n(&g_vp9.playhead_frame, 0U, __ATOMIC_RELEASE);
 
-    /* Allocate up to 16 concurrent GOP decoder contexts in GDDR5 (~560 MiB) */
-    uint32_t nctx = VP9_BG_WORKERS;
+    uint32_t nctx = VP9_NUM_TEAMS;
     if (nctx > ctx->num_gops) nctx = ctx->num_gops;
     if (nctx == 0) nctx = 1;
     g_vp9.num_ctxs  = nctx;
@@ -631,10 +641,10 @@ int mvex_vp9_init(struct mvex_media_ctx *ctx) {
         }
     }
 
-    /* Allocate 2,560-slot (~7.8 GiB) GDDR5 rolling YUV420 decoded frame ring */
+    /* Allocate 3,400-slot (~10.4 GiB) GDDR5 rolling YUV420 decoded frame ring! */
     uint32_t nslots = VP9_YUV_RING_SLOTS;
     if (nslots > ctx->num_vframes) nslots = ctx->num_vframes;
-    uint64_t avail = (9ULL << 30) + (512ULL << 20); /* up to 9.5 GiB of 12 GiB budget */
+    uint64_t avail = (11ULL << 30) + (256ULL << 20); /* up to 11.25 GiB of 12 GiB budget */
     if (knc_vram_used_bytes() < avail) {
         uint64_t max_s = (avail - knc_vram_used_bytes()) / fb;
         if (nslots > max_s) nslots = (uint32_t)max_s;
@@ -666,7 +676,7 @@ void mvex_vp9_start(struct mvex_media_ctx *ctx) {
     __atomic_store_n(&g_vp9.stop_req, 0U, __ATOMIC_RELEASE);
     __atomic_add_fetch(&g_vp9.start_epoch, 1U, __ATOMIC_RELEASE);
     knc_sys_futex(&g_vp9.start_epoch, KNC_FUTEX_WAKE | KNC_FUTEX_PRIVATE_FLAG,
-                  VP9_BG_WORKERS, (const struct knc_timespec *)0);
+                  VP9_NUM_TEAMS, (const struct knc_timespec *)0);
 }
 
 void mvex_vp9_set_playhead(struct mvex_media_ctx *ctx, uint32_t frame_idx) {
@@ -686,6 +696,20 @@ int mvex_vp9_wait_frame(uint32_t frame_idx, uint64_t timeout_us) {
         knc_sleep_us(2000);
     }
     return -1;
+}
+
+uint32_t mvex_vp9_contiguous_ready(uint32_t from_frame, uint32_t max_check) {
+    if (!g_vp9.ready || g_vp9.num_slots == 0 || !g_vp9.media_ctx) return 0;
+    uint32_t tot = g_vp9.media_ctx->num_vframes;
+    uint32_t n = 0;
+    while (n < max_check && (from_frame + n) < tot) {
+        uint32_t f = from_frame + n;
+        if (__atomic_load_n(&g_vp9.slots[f % g_vp9.num_slots].frame_tag, __ATOMIC_ACQUIRE) != (int64_t)f) {
+            break;
+        }
+        n++;
+    }
+    return n;
 }
 
 /* Parallel 512-bit MVEX direct YUV420 -> RGBA8888 conversion worker */
@@ -714,8 +738,7 @@ static void vp9_yuv420_rgba_worker(uint32_t tid, uint32_t y0, uint32_t y1, void 
     }
 }
 
-/* Non-blocking presentation: converts ready GDDR5 YUV420 frame -> RGBA8888 via 512-bit MVEX!
- * Returns: 0 = rendered (see *out_actual_frame), 1 = not decoded yet (never blocks!), -1 = error. */
+/* Non-blocking presentation: converts ready GDDR5 YUV420 frame -> RGBA8888 via 512-bit MVEX! */
 int mvex_vp9_get_rgba(struct mvex_media_ctx *ctx, uint32_t frame_idx,
                       const struct mvex_video_fx_vec *fx, uint64_t *out_mvex_ops,
                       uint32_t *out_actual_frame) {
@@ -724,7 +747,6 @@ int mvex_vp9_get_rgba(struct mvex_media_ctx *ctx, uint32_t frame_idx,
     uint32_t chosen = frame_idx;
     uint32_t rslot  = chosen % g_vp9.num_slots;
     if (__atomic_load_n(&g_vp9.slots[rslot].frame_tag, __ATOMIC_ACQUIRE) != (int64_t)chosen) {
-        /* Fallback: pick highest already-decoded frame within the same GOP (zero stall!) */
         uint32_t g = find_gop_for_frame(ctx, frame_idx);
         uint32_t gstart = ctx->gops[g].start_frame;
         int found = 0;
@@ -738,12 +760,11 @@ int mvex_vp9_get_rgba(struct mvex_media_ctx *ctx, uint32_t frame_idx,
                 break;
             }
         }
-        if (!found) return 1; /* GOP keyframe still decoding in background */
+        if (!found) return 1;
     }
 
     if (out_actual_frame) *out_actual_frame = chosen;
 
-    /* Convert YUV420 -> RGBA8888 + live FX/Gamma across 32 MVEX worker threads in < 2.5 ms! */
     struct vp9_rgba_job rj;
     rj.y             = g_vp9.slots[rslot].y;
     rj.u             = g_vp9.slots[rslot].u;

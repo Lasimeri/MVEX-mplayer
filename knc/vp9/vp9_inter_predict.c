@@ -46,11 +46,47 @@ int hvr_vp9_inter_predict(uint8_t *dst,size_t ds,const uint8_t *ref,size_t rs,
 #ifdef __KNC__
  if(w>=16&&!(w&15)&&(fx||fy)){mvex_predict(dst,ds,ref,rs,fw,fh,w,h,ix,iy,fx,fy,filter);return 0;}
 #endif
- /* The zero-phase VP9 filter is an identity. Avoid applying 64 taps per
-  * sample to the overwhelmingly common integer and one-axis predictions. */
+ /* The zero-phase VP9 filter is an identity. Fast-copy interior blocks in
+  * 64-bit / 512-bit chunks instead of byte-by-byte clampi() loops! */
  if(!fx&&!fy){
-  for(unsigned r=0;r<h;r++)for(unsigned c=0;c<w;c++)
-   dst[(size_t)r*ds+c]=ref[(size_t)clampi(iy+(int)r,0,(int)fh-1)*rs+clampi(ix+(int)c,0,(int)fw-1)];
+  if(ix>=0&&iy>=0&&(unsigned)(ix+(int)w)<=fw&&(unsigned)(iy+(int)h)<=fh){
+   const uint8_t *sp=ref+(size_t)iy*rs+(size_t)ix;
+   uint8_t *dp=dst;
+   if(w==64&&(((uintptr_t)sp&63u)==0)&&(((uintptr_t)dp&63u)==0)){
+#ifdef __KNC__
+    for(unsigned r=0;r<h;r++){
+     _mm512_store_epi32(dp+(size_t)r*ds,_mm512_load_epi32(sp+(size_t)r*rs));
+    }
+    return 0;
+#endif
+   }
+   if((w&7u)==0){
+    unsigned qw=w>>3;
+    for(unsigned r=0;r<h;r++){
+     const uint8_t *sr=sp+(size_t)r*rs;
+     uint8_t *dr=dp+(size_t)r*ds;
+     for(unsigned c=0;c<qw;c++){
+      uint64_t v; __builtin_memcpy(&v,sr+(size_t)c*8u,8);
+      __builtin_memcpy(dr+(size_t)c*8u,&v,8);
+     }
+    }
+    return 0;
+   }
+   if(w==4){
+    for(unsigned r=0;r<h;r++){
+     uint32_t v; __builtin_memcpy(&v,sp+(size_t)r*rs,4);
+     __builtin_memcpy(dp+(size_t)r*ds,&v,4);
+    }
+    return 0;
+   }
+   for(unsigned r=0;r<h;r++)for(unsigned c=0;c<w;c++)dp[(size_t)r*ds+c]=sp[(size_t)r*rs+c];
+   return 0;
+  }
+  for(unsigned r=0;r<h;r++){
+   const uint8_t *sr=ref+(size_t)clampi(iy+(int)r,0,(int)fh-1)*rs;
+   uint8_t *dr=dst+(size_t)r*ds;
+   for(unsigned c=0;c<w;c++)dr[c]=sr[clampi(ix+(int)c,0,(int)fw-1)];
+  }
   return 0;
  }
  if(!fy){

@@ -81,8 +81,9 @@ enum mvex_play_state {
     MVEX_STATE_READY   = 2,
     MVEX_STATE_PLAYING = 3,
     MVEX_STATE_PAUSED  = 4,
-    MVEX_STATE_EOF     = 5,
-    MVEX_STATE_ERROR   = 6
+    MVEX_STATE_EOF       = 5,
+    MVEX_STATE_ERROR     = 6,
+    MVEX_STATE_BUFFERING = 7
 };
 
 /* MVEX 3x3 spatial post-FX mode executed in 512-bit ZMM */

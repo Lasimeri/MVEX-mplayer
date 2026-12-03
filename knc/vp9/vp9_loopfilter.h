@@ -10,6 +10,13 @@ int hvr_vp9_loop_filter(uint8_t *planes[3],const size_t stride[3],
                         const struct hvr_vp9_key_header *header,
                         const struct hvr_vp9_loop_state *state,
                         const struct hvr_vp9_motion_grid *grid);
+/* Parallel slice entry: pass=0 slices superblock rows [sb_start, sb_end),
+ * pass=1 slices superblock cols [sb_start, sb_end), across all 3 planes! */
+int hvr_vp9_loop_filter_slice(uint8_t *planes[3],const size_t stride[3],
+                              const struct hvr_vp9_key_header *header,
+                              const struct hvr_vp9_loop_state *state,
+                              const struct hvr_vp9_motion_grid *grid,
+                              unsigned pass,unsigned sb_start,unsigned sb_end);
 int hvr_vp9_loop_filter_plane(uint8_t *planes[3],const size_t stride[3],
                               const struct hvr_vp9_key_header *header,
                               const struct hvr_vp9_loop_state *state,

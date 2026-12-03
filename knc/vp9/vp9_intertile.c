@@ -9,6 +9,9 @@
 #include "vp9_tables.h"
 #include "vp9_transform.h"
 #include <string.h>
+#ifdef __KNC__
+#include <immintrin.h>
+#endif
 #ifdef HVR_TRACE
 #include <stdio.h>
 extern int hvr_trace_frame;
@@ -434,34 +437,106 @@ static int block(struct decoder *d, unsigned r, unsigned c, unsigned bw,
     unsigned ptx = min_u(tx, log2u(min_u(pw, ph)) - 2), side = 4u << ptx,
              step = 1u << ptx;
     unsigned maxx = (d->miw * 8) >> sub, maxy = (d->mih * 8) >> sub;
+
+    /* Ultra-fast direct 512-bit MVEX / 64-bit copy for skipped zero-MV single-ref blocks! */
+    if (skip && vector_count == 1 && vectors[0].row == 0 && vectors[0].col == 0 &&
+        px + pw <= maxx && py + ph <= maxy) {
+      const uint8_t *sp = d->ref[current.a][plane] + (size_t)py * d->stride[plane] + px;
+      uint8_t *dp = d->p[plane] + (size_t)py * d->stride[plane] + px;
+      size_t st = d->stride[plane];
+#ifdef __KNC__
+      if (pw == 64 && (((uintptr_t)sp & 63u) == 0) && (((uintptr_t)dp & 63u) == 0)) {
+        for (unsigned y = 0; y < ph; y++) {
+          _mm512_store_epi32(dp + (size_t)y * st, _mm512_load_epi32(sp + (size_t)y * st));
+        }
+      } else
+#endif
+      if ((pw & 7u) == 0) {
+        unsigned qw = pw >> 3;
+        for (unsigned y = 0; y < ph; y++) {
+          const uint8_t *sr = sp + (size_t)y * st;
+          uint8_t *dr = dp + (size_t)y * st;
+          for (unsigned q = 0; q < qw; q++) {
+            uint64_t v; __builtin_memcpy(&v, sr + (size_t)q * 8u, 8);
+            __builtin_memcpy(dr + (size_t)q * 8u, &v, 8);
+          }
+        }
+      } else {
+        for (unsigned y = 0; y < ph; y++) {
+          const uint8_t *sr = sp + (size_t)y * st;
+          uint8_t *dr = dp + (size_t)y * st;
+          for (unsigned x = 0; x < pw; x++) dr[x] = sr[x];
+        }
+      }
+      for (unsigned sx = 0; sx < pw; sx += 4) {
+        if ((px + sx) / 4 < NZ_MAX) d->anz[plane][(px + sx) / 4] = 0;
+      }
+      for (unsigned sy = 0; sy < ph; sy += 4) {
+        d->lnz[plane][((py + sy) / 4) & 15] = 0;
+      }
+      continue;
+    }
+
     for (unsigned sy = 0; sy < ph; sy += side)
       for (unsigned sx = 0; sx < pw; sx += side) {
         unsigned xx = px + sx, yy = py + sy, eob = 0;
         if (xx < maxx && yy < maxy) {
-          uint8_t pred[2][1024];
           unsigned fw=(h->frame.width+sub)>>sub,fh=(h->frame.height+sub)>>sub;
-          for(unsigned list=0;list<vector_count;list++){
-            unsigned rf=list?current.b:current.a;
-            if(vectors[list].row==0 && vectors[list].col==0){
-              for(unsigned y=0;y<side;y++)memcpy(pred[list]+y*side,
-                d->ref[rf][plane]+(size_t)(yy+y)*d->stride[plane]+xx,side);
-              continue;
+          if (vector_count == 1) {
+            unsigned rf = current.a;
+            uint8_t *dp = d->p[plane] + (size_t)yy * d->stride[plane] + xx;
+            if (vectors[0].row == 0 && vectors[0].col == 0) {
+              const uint8_t *sp = d->ref[rf][plane] + (size_t)yy * d->stride[plane] + xx;
+              size_t st = d->stride[plane];
+              if ((side & 7u) == 0) {
+                unsigned qw = side >> 3;
+                for (unsigned y = 0; y < side; y++) {
+                  for (unsigned q = 0; q < qw; q++) {
+                    uint64_t v; __builtin_memcpy(&v, sp + (size_t)y * st + (size_t)q * 8u, 8);
+                    __builtin_memcpy(dp + (size_t)y * st + (size_t)q * 8u, &v, 8);
+                  }
+                }
+              } else {
+                for (unsigned y = 0; y < side; y++) {
+                  uint32_t v; __builtin_memcpy(&v, sp + (size_t)y * st, 4);
+                  __builtin_memcpy(dp + (size_t)y * st, &v, 4);
+                }
+              }
+            } else {
+              int sy_mv=clamp_int((2*vectors[0].row)>>sub,
+                -((int)r*8*16>>sub)-((4+(int)(bh>>sub))*16),
+                (((int)d->mih-(int)(bh/8)-(int)r)*8*16>>sub)+((4+(int)(bh>>sub))*16-16));
+              int sx_mv=clamp_int((2*vectors[0].col)>>sub,
+                -((int)c*8*16>>sub)-((4+(int)(bw>>sub))*16),
+                (((int)d->miw-(int)(bw/8)-(int)c)*8*16>>sub)+((4+(int)(bw>>sub))*16-16));
+              int mr=sub?sy_mv:sy_mv/2,mc=sub?sx_mv:sx_mv/2;
+              if(hvr_vp9_inter_predict(dp,d->stride[plane],d->ref[rf][plane],d->stride[plane],fw,fh,xx,yy,side,side,mr,mc,sub,filter))return -1;
             }
-            int sy=clamp_int((2*vectors[list].row)>>sub,
-              -((int)r*8*16>>sub)-((4+(int)(bh>>sub))*16),
-              (((int)d->mih-(int)(bh/8)-(int)r)*8*16>>sub)+((4+(int)(bh>>sub))*16-16));
-            int sx=clamp_int((2*vectors[list].col)>>sub,
-              -((int)c*8*16>>sub)-((4+(int)(bw>>sub))*16),
-              (((int)d->miw-(int)(bw/8)-(int)c)*8*16>>sub)+((4+(int)(bw>>sub))*16-16));
-            /* Convert clamped plane 1/16-sample vectors back to the helper's
-             * eighth-luma units. The clamp limits are always even on luma. */
-            int mr=sub?sy:sy/2,mc=sub?sx:sx/2;
-            if(hvr_vp9_inter_predict(pred[list],side,d->ref[rf][plane],d->stride[plane],fw,fh,xx,yy,side,side,mr,mc,sub,filter))return -1;
-          }
-          for(unsigned y=0;y<side;y++)for(unsigned x=0;x<side;x++){
-            unsigned val=pred[0][y*side+x];
-            if(vector_count==2)val=(val+pred[1][y*side+x]+1)>>1;
-            d->p[plane][(size_t)(yy+y)*d->stride[plane]+xx+x]=(uint8_t)val;
+          } else {
+            uint8_t pred[2][1024];
+            for(unsigned list=0;list<2;list++){
+              unsigned rf=list?current.b:current.a;
+              if(vectors[list].row==0 && vectors[list].col==0){
+                const uint8_t *sp = d->ref[rf][plane] + (size_t)yy * d->stride[plane] + xx;
+                size_t st = d->stride[plane];
+                for(unsigned y=0;y<side;y++) {
+                  for(unsigned x=0;x<side;x++) pred[list][y*side+x] = sp[(size_t)y*st+x];
+                }
+                continue;
+              }
+              int sy_mv=clamp_int((2*vectors[list].row)>>sub,
+                -((int)r*8*16>>sub)-((4+(int)(bh>>sub))*16),
+                (((int)d->mih-(int)(bh/8)-(int)r)*8*16>>sub)+((4+(int)(bh>>sub))*16-16));
+              int sx_mv=clamp_int((2*vectors[list].col)>>sub,
+                -((int)c*8*16>>sub)-((4+(int)(bw>>sub))*16),
+                (((int)d->miw-(int)(bw/8)-(int)c)*8*16>>sub)+((4+(int)(bw>>sub))*16-16));
+              int mr=sub?sy_mv:sy_mv/2,mc=sub?sx_mv:sx_mv/2;
+              if(hvr_vp9_inter_predict(pred[list],side,d->ref[rf][plane],d->stride[plane],fw,fh,xx,yy,side,side,mr,mc,sub,filter))return -1;
+            }
+            for(unsigned y=0;y<side;y++)for(unsigned x=0;x<side;x++){
+              unsigned val=(pred[0][y*side+x]+pred[1][y*side+x]+1)>>1;
+              d->p[plane][(size_t)(yy+y)*d->stride[plane]+xx+x]=(uint8_t)val;
+            }
           }
           if (!skip) {
             unsigned a = 0, l = 0;
@@ -484,23 +559,25 @@ static int block(struct decoder *d, unsigned r, unsigned c, unsigned bw,
               d->result->detail=(unsigned)(-coeff_rc)*1000000u+ptx*100000u+sub*10000u+(a+l)*1000u+(unsigned)(d->b.bit/8);
               return -1;
             }
-            eob_total += eob != 0;
-            int dc = qclip((int)h->base_qindex +
-                           (sub ? h->uv_dc_delta : h->y_dc_delta)),
-                ac = qclip((int)h->base_qindex + (sub ? h->uv_ac_delta : 0));
-            for (unsigned i = 0; i < side * side; i++)
-              coeff[i] =
-                  (coeff[i] * (i ? hvr_ac_qlookup[ac] : hvr_dc_qlookup[dc])) /
-                  (ptx == 3 ? 2 : 1);
-            d->result->reason = 35;
-            if (hvr_vp9_inverse_dct(coeff, residual, side))
-              return -1;
-            for (unsigned y = 0; y < side; y++)
-              for (unsigned x = 0; x < side; x++) {
-                size_t pos = (size_t)(yy + y) * d->stride[plane] + xx + x;
-                d->p[plane][pos] =
-                    clip(d->p[plane][pos] + residual[y * side + x]);
-              }
+            if (eob != 0) {
+              eob_total++;
+              int dc = qclip((int)h->base_qindex +
+                             (sub ? h->uv_dc_delta : h->y_dc_delta)),
+                  ac = qclip((int)h->base_qindex + (sub ? h->uv_ac_delta : 0));
+              for (unsigned i = 0; i < side * side; i++)
+                coeff[i] =
+                    (coeff[i] * (i ? hvr_ac_qlookup[ac] : hvr_dc_qlookup[dc])) /
+                    (ptx == 3 ? 2 : 1);
+              d->result->reason = 35;
+              if (hvr_vp9_inverse_dct(coeff, residual, side))
+                return -1;
+              for (unsigned y = 0; y < side; y++)
+                for (unsigned x = 0; x < side; x++) {
+                  size_t pos = (size_t)(yy + y) * d->stride[plane] + xx + x;
+                  d->p[plane][pos] =
+                      clip(d->p[plane][pos] + residual[y * side + x]);
+                }
+            }
           }
         }
         for (unsigned i = 0; i < step; i++) {
