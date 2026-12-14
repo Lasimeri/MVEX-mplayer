@@ -100,6 +100,7 @@ int      mvex_vp9_get_rgba(struct mvex_media_ctx *ctx, uint32_t frame_idx,
                            const struct mvex_video_fx_vec *fx, uint64_t *out_mvex_ops,
                            uint32_t *out_actual_frame);
 uint32_t mvex_vp9_cached_frames(void);
+uint32_t mvex_vp9_ring_slots(void);
 
 /* From-scratch RFC 6716 Opus-CELT Fullband Stereo Decoder (dec_opus_celt.c) */
 int  mvex_opus_celt_init(void);

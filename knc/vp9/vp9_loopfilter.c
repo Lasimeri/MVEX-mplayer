@@ -2,6 +2,12 @@
 #include <stdlib.h>
 #ifdef __KNC__
 #include <immintrin.h>
+extern void mvex_vp9_lf_h16(uint8_t *at, size_t stride, uint32_t size,
+                            int32_t limit, int32_t blimit, int32_t thresh,
+                            uint32_t active_mask);
+extern void mvex_vp9_lf_v16(uint8_t *at, size_t stride, uint32_t size,
+                            int32_t limit, int32_t blimit, int32_t thresh,
+                            uint32_t active_mask);
 #endif
 
 void hvr_vp9_loop_reset(struct hvr_vp9_loop_state *s) {
@@ -227,7 +233,20 @@ static void flush_batch(struct filter_batch *batch, uint8_t *p, size_t stride,
     batch->count = 0;
 }
 
-/* Fast cell-granularity single-pass superblock filter (pass=0 vertical, pass=1 horizontal) */
+struct lf_cell_cfg {
+    uint8_t active;
+    uint8_t size;
+    uint8_t limit;
+    uint8_t blimit;
+    uint8_t thresh;
+};
+
+static inline int lf_cfg_eq(const struct lf_cell_cfg *a, const struct lf_cell_cfg *b) {
+    return a->active == b->active && a->size == b->size &&
+           a->limit == b->limit && a->blimit == b->blimit && a->thresh == b->thresh;
+}
+
+/* Fast cell-granularity + 512-bit KNC MVEX-ASM superblock filter (pass=0 vertical, pass=1 horizontal) */
 static int filter_sb_pass(uint8_t *p[3], const size_t stride[3],
                           const struct hvr_vp9_key_header *h,
                           const struct hvr_vp9_loop_state *state,
@@ -240,7 +259,6 @@ static int filter_sb_pass(uint8_t *p[3], const size_t stride[3],
     int fw = (int)(gw8 >> sub), fh = (int)(gh8 >> sub);
     uint8_t *pl = p[plane];
     size_t st = stride[plane];
-    ptrdiff_t step = pass ? (ptrdiff_t)st : 1;
     int dx = !pass, dy = (int)pass;
 
     /* Fast path: if entire 64x64 superblock is a single skipped inter block, ONLY edge 0 can fire! */
@@ -262,14 +280,17 @@ static int filter_sb_pass(uint8_t *p[3], const size_t stride[3],
             if (x == 0 || x >= gw8) continue;
         }
 
-        struct filter_batch batch;
-        batch.count = 0;
+        struct lf_cell_cfg cfgs[8];
+        unsigned ncells = 0;
+        unsigned any_active = 0;
 
-        /* Step by 8x8 motion cells instead of single pixels: 8x fewer grid lookups! */
         for (unsigned ci = 0; ci < len; ci += cell_span) {
             unsigned x0 = col * 8U + (pass ? (ci << sub) : edge * (4U << sub));
             unsigned y0 = row * 8U + (pass ? edge * (4U << sub) : (ci << sub));
             if (x0 >= gw8 || y0 >= gh8) break;
+
+            struct lf_cell_cfg *cfg = &cfgs[ncells++];
+            cfg->active = 0;
 
             unsigned lc = ((x0 >> 3) >> sub) << sub;
             unsigned lr = ((y0 >> 3) >> sub) << sub;
@@ -310,50 +331,101 @@ static int filter_sb_pass(uint8_t *p[3], const size_t stride[3],
             int blimit = 2 * (lvl + 2) + limit;
             int thresh = lvl >> 4;
 
-            /* Process the cell_span (8 luma or 4 chroma) pixels in this eligible cell */
-            unsigned end_i = ci + cell_span;
-            if (end_i > len) end_i = len;
-            for (unsigned i = ci; i < end_i; i++) {
+            cfg->active = 1;
+            cfg->size   = (uint8_t)size;
+            cfg->limit  = (uint8_t)limit;
+            cfg->blimit = (uint8_t)blimit;
+            cfg->thresh = (uint8_t)thresh;
+            any_active = 1;
+        }
+        if (!any_active) continue;
+
+#ifdef __KNC__
+        /* Check if edge is fully interior for pure 512-bit KNC MVEX-ASM fast path! */
+        unsigned e_coord = pass ? ((row * 8U + edge * (4U << sub)) >> sub)
+                                : ((col * 8U + edge * (4U << sub)) >> sub);
+        int edge_interior = pass ? ((int)e_coord >= 8 && (int)e_coord + 7 < fh)
+                                 : ((int)e_coord >= 8 && (int)e_coord + 7 < fw);
+
+        if (edge_interior) {
+            unsigned cidx = 0;
+            while (cidx < ncells) {
+                if (!cfgs[cidx].active) { cidx++; continue; }
+                unsigned run = 1;
+                unsigned max_run = 16U / cell_span; /* 2 cells for luma (16px), 4 cells for chroma (16px) */
+                while (run < max_run && cidx + run < ncells && lf_cfg_eq(&cfgs[cidx], &cfgs[cidx + run])) {
+                    run++;
+                }
+                /* Ensure power-of-2 chunk width (4, 8, or 16 px) matching active_mask 0x000F/0x00FF/0xFFFF */
+                if (run == 3U) run = 2U;
+                unsigned px_cnt = run * cell_span;
+                unsigned ci = cidx * cell_span;
+                unsigned x = col * 8U + (pass ? (ci << sub) : edge * (4U << sub));
+                unsigned y = row * 8U + (pass ? edge * (4U << sub) : (ci << sub));
+                int sx = (int)(x >> sub), sy = (int)(y >> sub);
+
+                /* Guard frame end along the edge direction */
+                int span_ok = pass ? (sx + (int)px_cnt <= fw) : (sy + (int)px_cnt <= fh);
+                if (span_ok) {
+                    uint32_t amask = (px_cnt == 16U) ? 0xFFFFU : (px_cnt == 8U ? 0x00FFU : 0x000FU);
+                    uint8_t *at = pl + (size_t)sy * st + sx;
+                    if (pass) {
+                        mvex_vp9_lf_h16(at, st, cfgs[cidx].size, cfgs[cidx].limit,
+                                        cfgs[cidx].blimit, cfgs[cidx].thresh, amask);
+                    } else {
+                        mvex_vp9_lf_v16(at, st, cfgs[cidx].size, cfgs[cidx].limit,
+                                        cfgs[cidx].blimit, cfgs[cidx].thresh, amask);
+                    }
+                    cidx += run;
+                    continue;
+                }
+                /* Rare edge tail clipping past fw/fh: handle scalar */
+                struct filter_batch batch;
+                batch.count = 0;
+                for (unsigned i = ci; i < ci + cell_span; i++) {
+                    unsigned bx = col * 8U + (pass ? (i << sub) : edge * (4U << sub));
+                    unsigned by = row * 8U + (pass ? edge * (4U << sub) : (i << sub));
+                    if (bx >= gw8 || by >= gh8) break;
+                    int bsx = (int)(bx >> sub), bsy = (int)(by >> sub);
+                    unsigned n = batch.count++;
+                    batch.x[n] = bsx; batch.y[n] = bsy; batch.size[n] = cfgs[cidx].size;
+                    batch.limit[n] = cfgs[cidx].limit; batch.blimit[n] = cfgs[cidx].blimit;
+                    batch.thresh[n] = cfgs[cidx].thresh;
+                    for (int j = 0; j < 4; j++) {
+                        batch.values[j][n]     = readp(pl, st, bsx, bsy, dx, dy, -1 - j, fw, fh);
+                        batch.values[4 + j][n] = readp(pl, st, bsx, bsy, dx, dy, j, fw, fh);
+                    }
+                    batch.values[8][n] = cfgs[cidx].limit;
+                    batch.values[9][n] = cfgs[cidx].blimit;
+                }
+                flush_batch(&batch, pl, st, dx, dy, fw, fh);
+                cidx++;
+            }
+            continue;
+        }
+#endif
+        /* Boundary edges (within 8 px of frame border): exact clamped fallback */
+        struct filter_batch batch;
+        batch.count = 0;
+        for (unsigned cidx = 0; cidx < ncells; cidx++) {
+            if (!cfgs[cidx].active) continue;
+            unsigned ci = cidx * cell_span;
+            for (unsigned i = ci; i < ci + cell_span; i++) {
                 unsigned x = col * 8U + (pass ? (i << sub) : edge * (4U << sub));
                 unsigned y = row * 8U + (pass ? edge * (4U << sub) : (i << sub));
                 if (x >= gw8 || y >= gh8) break;
                 int sx = (int)(x >> sub), sy = (int)(y >> sub);
-
-                int interior = pass ? (sy >= 8 && sy + 7 < fh) : (sx >= 8 && sx + 7 < fw);
-                if (interior) {
-                    const uint8_t *at = pl + (size_t)sy * st + sx;
-                    /* Ultra-fast constant-edge reject for BOTH 8-tap (size<2) AND 16-tap (size==2)! */
-                    uint8_t v0 = at[0];
-                    if (at[-step] == v0 && at[step] == v0 && at[-2 * step] == v0 && at[2 * step] == v0 &&
-                        at[-3 * step] == v0 && at[3 * step] == v0 && at[-4 * step] == v0) {
-                        if (size < 2U) continue;
-                        if (at[-5 * step] == v0 && at[4 * step] == v0 && at[-6 * step] == v0 && at[5 * step] == v0 &&
-                            at[-7 * step] == v0 && at[6 * step] == v0 && at[-8 * step] == v0 && at[7 * step] == v0) {
-                            continue;
-                        }
-                    }
-                    unsigned n = batch.count++;
-                    batch.x[n] = sx; batch.y[n] = sy; batch.size[n] = (int)size;
-                    batch.limit[n] = limit; batch.blimit[n] = blimit; batch.thresh[n] = thresh;
-                    for (int j = 0; j < 4; j++) {
-                        batch.values[j][n]     = at[-(j + 1) * step];
-                        batch.values[4 + j][n] = at[j * step];
-                    }
-                    batch.values[8][n] = limit;
-                    batch.values[9][n] = blimit;
-                    if (batch.count == 16U) flush_batch(&batch, pl, st, dx, dy, fw, fh);
-                } else {
-                    unsigned n = batch.count++;
-                    batch.x[n] = sx; batch.y[n] = sy; batch.size[n] = (int)size;
-                    batch.limit[n] = limit; batch.blimit[n] = blimit; batch.thresh[n] = thresh;
-                    for (int j = 0; j < 4; j++) {
-                        batch.values[j][n]     = readp(pl, st, sx, sy, dx, dy, -1 - j, fw, fh);
-                        batch.values[4 + j][n] = readp(pl, st, sx, sy, dx, dy, j, fw, fh);
-                    }
-                    batch.values[8][n] = limit;
-                    batch.values[9][n] = blimit;
-                    if (batch.count == 16U) flush_batch(&batch, pl, st, dx, dy, fw, fh);
+                unsigned n = batch.count++;
+                batch.x[n] = sx; batch.y[n] = sy; batch.size[n] = cfgs[cidx].size;
+                batch.limit[n] = cfgs[cidx].limit; batch.blimit[n] = cfgs[cidx].blimit;
+                batch.thresh[n] = cfgs[cidx].thresh;
+                for (int j = 0; j < 4; j++) {
+                    batch.values[j][n]     = readp(pl, st, sx, sy, dx, dy, -1 - j, fw, fh);
+                    batch.values[4 + j][n] = readp(pl, st, sx, sy, dx, dy, j, fw, fh);
                 }
+                batch.values[8][n] = cfgs[cidx].limit;
+                batch.values[9][n] = cfgs[cidx].blimit;
+                if (batch.count == 16U) flush_batch(&batch, pl, st, dx, dy, fw, fh);
             }
         }
         flush_batch(&batch, pl, st, dx, dy, fw, fh);

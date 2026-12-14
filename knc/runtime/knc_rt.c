@@ -192,6 +192,14 @@ uint64_t knc_vram_used_bytes(void) {
     return g_vram_cur;
 }
 
+uint64_t knc_free_gddr5_bytes(void) {
+    struct knc_sysinfo si;
+    knc_memzero(&si, sizeof(si));
+    if (knc_sys_sysinfo(&si) != 0) return 0ULL;
+    uint64_t unit = si.mem_unit ? (uint64_t)si.mem_unit : 1ULL;
+    return (si.freeram + si.bufferram) * unit;
+}
+
 /* ============================================================================
  * Multi-Core KNC Worker Pool (raw clone() + futex + atomic work-stealing)
  * ============================================================================ */

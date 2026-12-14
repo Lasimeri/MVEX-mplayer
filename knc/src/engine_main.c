@@ -107,7 +107,7 @@ static void format_buffer_status(volatile char *dst, size_t cap,
                                  uint32_t ready, uint32_t target, uint32_t total_cached) {
     char buf[128];
     char *p = buf, *end = buf + sizeof(buf);
-    p = append_str(p, end, "Buffering 12 GiB GDDR5 (40 KNC VP9 cores): ");
+    p = append_str(p, end, "Buffering GDDR5 (48 KNC VP9 cores): ");
     p = append_u64(p, end, ready);
     p = append_str(p, end, "/");
     p = append_u64(p, end, target);
@@ -120,7 +120,10 @@ static void format_buffer_status(volatile char *dst, size_t cap,
 static uint32_t compute_preroll_target(const struct mvex_media_ctx *m, uint32_t from_frame) {
     if (m->fmt != MVEX_FMT_WEBM || !m->has_video || from_frame >= m->num_vframes) return 0U;
     uint32_t rem = m->num_vframes - from_frame;
-    uint32_t want = 220U; /* 3.67s contiguous pre-roll -> zero GOP-0 underrun, locked 60.0 FPS! */
+    uint32_t slots = mvex_vp9_ring_slots();
+    uint32_t want = 210U; /* 3.50s contiguous pre-roll: leaves <=94 GOP-0 frames (<3.9s @ 24 FPS < 5.07s) -> 0 skips! */
+    if (slots > 0U && want > slots / 2U) want = slots / 2U;
+    if (want < 16U) want = 16U;
     if (want > rem) want = rem;
     return want;
 }
@@ -465,13 +468,13 @@ int knc_main(int argc, char **argv) {
         return 1;
     }
 
-    /* 2. Spawn 24 MVEX presentation threads (cores 1..12) + 40 async VP9 team threads (cores 13..52) */
+    /* 2. Spawn 24 MVEX presentation threads (cores 1..12) + 48 async VP9 team threads (cores 13..60) */
     if (knc_pool_init(24U) != 0) {
         knc_log_str("[MVEX-mplayer-KNC] WARNING: partial worker pool init\n");
     }
     mvex_vp9_boot_workers();
     knc_log_str("[MVEX-mplayer-KNC] Worker threads online: ");
-    knc_log_u64((uint64_t)knc_pool_num_workers() + 40ULL);
+    knc_log_u64((uint64_t)knc_pool_num_workers() + 48ULL);
     knc_log_nl();
 
     /* 3. Map PCIe shared memory window /dev/phihost [1024, 1280) MiB */
@@ -495,7 +498,7 @@ int knc_main(int argc, char **argv) {
     knc_memzero((void *)hdr, sizeof(*hdr));
     hdr->version           = MVEX_PROTO_VERSION;
     hdr->card_pid          = (uint32_t)knc_sys_getpid();
-    hdr->active_threads    = knc_pool_num_workers() + 40U;
+    hdr->active_threads    = knc_pool_num_workers() + 48U;
     hdr->isa_x87_count     = 0;
     hdr->isa_illegal_count = 0;
     hdr->vram_budget_bytes = MVEX_VRAM_BUDGET_BYTES;

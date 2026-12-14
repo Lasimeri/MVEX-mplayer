@@ -7,6 +7,10 @@
 #include "vp9_transform.h"
 #include "vp9_intertile.h"
 #include <string.h>
+#ifdef __KNC__
+extern void mvex_vp9_add_res(uint8_t *dst, size_t ds, const int32_t *res, uint32_t side);
+extern void mvex_vp9_add_dc(uint8_t *dst, size_t ds, int32_t dc_val, uint32_t side);
+#endif
 #define MI_MAX 512
 #define NZ_MAX 1024
 struct decoder {
@@ -31,7 +35,9 @@ static int fail(struct decoder *d, unsigned reason, unsigned r, unsigned c,
 }
 static unsigned min_u(unsigned a, unsigned b) { return a < b ? a : b; }
 static int qclip(int q) { return q < 0 ? 0 : q > 255 ? 255 : q; }
+#ifndef __KNC__
 static uint8_t clip(int v) { return (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v); }
+#endif
 static unsigned mode_index(enum hvr_vp9_intra_mode m) {
   switch (m) {
   case HVR_DC:
@@ -159,22 +165,57 @@ static int block(struct decoder *d, unsigned r, unsigned c, unsigned bw,
             if (hvr_vp9_coefficients_type(&d->b, ptx, sub, 0, a + l, type,
                                           coeff, &eob, d->model))
               return -1;
-            int dc = qclip((int)h->base_qindex +
-                           (sub ? h->uv_dc_delta : h->y_dc_delta)),
-                ac = qclip((int)h->base_qindex + (sub ? h->uv_ac_delta : 0));
-            for (unsigned i = 0; i < side * side; i++)
-              coeff[i] =
-                  (coeff[i] * (i ? hvr_ac_qlookup[ac] : hvr_dc_qlookup[dc])) /
-                  (ptx == 3 ? 2 : 1);
-            d->result->reason = 35;
-            if (hvr_vp9_inverse_transform(coeff, residual, side, type))
-              return -1;
-            for (unsigned y = 0; y < side; y++)
-              for (unsigned x = 0; x < side; x++) {
-                size_t pos = (size_t)(yy + y) * d->stride[plane] + xx + x;
-                d->p[plane][pos] =
-                    clip(d->p[plane][pos] + residual[y * side + x]);
+            if (eob != 0) {
+              int dc = qclip((int)h->base_qindex +
+                             (sub ? h->uv_dc_delta : h->y_dc_delta)),
+                  ac = qclip((int)h->base_qindex + (sub ? h->uv_ac_delta : 0));
+              if (eob == 1 && type == 0) {
+                int32_t dq = coeff[0] * hvr_dc_qlookup[dc];
+                if (ptx == 3) dq /= 2;
+                if (dq < -32768 || dq > 32767) return -1;
+                int32_t t1 = (int32_t)(((int64_t)dq * 11585 + 8192) >> 14);
+                int32_t t2 = (int32_t)(((int64_t)t1 * 11585 + 8192) >> 14);
+                unsigned sh = (ptx == 0) ? 4U : (ptx == 1) ? 5U : 6U;
+                int32_t dc_res = (t2 + (1 << (sh - 1))) >> sh;
+                if (dc_res != 0) {
+                  uint8_t *dp = d->p[plane] + (size_t)yy * d->stride[plane] + xx;
+                  size_t st = d->stride[plane];
+#ifdef __KNC__
+                  mvex_vp9_add_dc(dp, st, dc_res, side);
+#else
+                  for (unsigned y = 0; y < side; y++) {
+                    uint8_t *dr = dp + (size_t)y * st;
+                    for (unsigned x = 0; x < side; x++) dr[x] = clip((int)dr[x] + dc_res);
+                  }
+#endif
+                }
+              } else {
+                int dc_q = hvr_dc_qlookup[dc], ac_q = hvr_ac_qlookup[ac];
+                if (ptx == 3) {
+                  coeff[0] = (coeff[0] * dc_q) / 2;
+                  for (unsigned i = 1; i < side * side; i++)
+                    if (coeff[i]) coeff[i] = (coeff[i] * ac_q) / 2;
+                } else {
+                  coeff[0] *= dc_q;
+                  for (unsigned i = 1; i < side * side; i++)
+                    if (coeff[i]) coeff[i] *= ac_q;
+                }
+                d->result->reason = 35;
+                if (hvr_vp9_inverse_transform(coeff, residual, side, type))
+                  return -1;
+                uint8_t *dp = d->p[plane] + (size_t)yy * d->stride[plane] + xx;
+                size_t st = d->stride[plane];
+#ifdef __KNC__
+                mvex_vp9_add_res(dp, st, residual, side);
+#else
+                for (unsigned y = 0; y < side; y++) {
+                  uint8_t *dr = dp + (size_t)y * st;
+                  const int32_t *rr = residual + y * side;
+                  for (unsigned x = 0; x < side; x++) dr[x] = clip((int)dr[x] + rr[x]);
+                }
+#endif
               }
+            }
           }
         }
         for (unsigned i = 0; i < step; i++) {

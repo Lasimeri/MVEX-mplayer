@@ -68,6 +68,13 @@ knc_sys_getpid:
     syscall
     ret
 
+.globl knc_sys_sysinfo
+.type knc_sys_sysinfo, @function
+knc_sys_sysinfo:
+    movl $99, %eax             /* SYS_sysinfo */
+    syscall
+    ret
+
 .globl knc_sys_futex
 .type knc_sys_futex, @function
 knc_sys_futex:

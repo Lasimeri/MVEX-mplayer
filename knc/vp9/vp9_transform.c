@@ -1,8 +1,6 @@
 #include "vp9_transform.h"
-static int32_t floor_pow2(int32_t x, unsigned n) {
-  if (x >= 0)
-    return x / (1 << n);
-  return -(int32_t)((-(int64_t)x + (1 << n) - 1) / (1 << n));
+static inline int32_t floor_pow2(int32_t x, unsigned n) {
+  return x >> n;
 }
 static void wht(int32_t t[4], unsigned shift) {
   int32_t a = floor_pow2(t[0], shift), c = floor_pow2(t[1], shift),
@@ -44,10 +42,9 @@ int hvr_vp9_inverse_wht4(const int32_t in[16], int32_t out[16]) {
   }
   return 0;
 }
-/* Round2 as defined by VP9: floor((x + 2^(n-1)) / 2^n). */
-static int32_t round2(int64_t x, unsigned n) {
-  int64_t v = x + ((int64_t)1 << (n - 1));
-  return (int32_t)(v >= 0 ? v / (1 << n) : -((-v + (1 << n) - 1) / (1 << n)));
+/* Round2 as defined by VP9: floor((x + 2^(n-1)) / 2^n), exact 1-cycle shift! */
+static inline int32_t round2(int64_t x, unsigned n) {
+  return (int32_t)((x + ((int64_t)1 << (n - 1))) >> n);
 }
 static void idct4(int32_t t[4]) {
   int32_t a = t[0], b = t[2], c = t[1], d = t[3];
@@ -89,18 +86,21 @@ static const int16_t cosine[33] = {
     16384, 16364, 16305, 16207, 16069, 15893, 15679, 15426, 15137, 14811, 14449,
     14053, 13623, 13160, 12665, 12140, 11585, 11003, 10394, 9760,  9102,  8423,
     7723,  7005,  6270,  5520,  4756,  3981,  3196,  2404,  1606,  804,   0};
-static int cos64(int angle) {
+static inline int cos64(int angle) {
   unsigned a = (unsigned)angle & 127;
   return a <= 32   ? cosine[a]
          : a <= 64 ? -cosine[64 - a]
          : a <= 96 ? -cosine[a - 64]
                    : cosine[128 - a];
 }
-static unsigned reverse_bits(unsigned n, unsigned v) {
-  unsigned r = 0;
-  for (unsigned i = 0; i < n; i++)
-    r = (r << 1) | ((v >> i) & 1);
-  return r;
+static const uint8_t rev2[4]  = {0, 2, 1, 3};
+static const uint8_t rev3[8]  = {0, 4, 2, 6, 1, 5, 3, 7};
+static const uint8_t rev4[16] = {0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15};
+static const uint8_t rev5[32] = {
+    0, 16, 8, 24, 4, 20, 12, 28, 2, 18, 10, 26, 6, 22, 14, 30,
+    1, 17, 9, 25, 5, 21, 13, 29, 3, 19, 11, 27, 7, 23, 15, 31};
+static inline unsigned reverse_bits(unsigned n, unsigned v) {
+  return n == 5 ? rev5[v] : n == 4 ? rev4[v] : n == 3 ? rev3[v] : rev2[v];
 }
 static void butterfly(int32_t *t, unsigned a, unsigned b, int angle, int flip) {
   int32_t x = round2((int64_t)t[a] * cos64(angle) -
@@ -211,16 +211,20 @@ static void iadst1(int32_t *t,unsigned n){
 int hvr_vp9_inverse_transform(const int32_t *in,int32_t *out,unsigned side,unsigned type){
   if(!in||!out||(side!=4&&side!=8&&side!=16&&side!=32)||type>3||(side==32&&type))return -1;
   unsigned n=side==4?2:side==8?3:side==16?4:5;int32_t tmp[1024],t[32];
-  for(unsigned i=0;i<side*side;i++)if(in[i]<-32768||in[i]>32767)return -1;
   for(unsigned y=0;y<side;y++){
-    for(unsigned x=0;x<side;x++)t[x]=in[y*side+x];
-    if(type==2||type==3)iadst1(t,n);else idct1(t,n);
+    const int32_t *row=in+y*side;
+    int32_t nz=0;
+    for(unsigned x=0;x<side;x++){ int32_t v=row[x]; if(v<-32768||v>32767)return -1; nz|=v; t[x]=v; }
+    if(!nz){ for(unsigned x=0;x<side;x++) tmp[y*side+x]=0; continue; }
+    if(type==2||type==3)iadst1(t,n);else if(side==4)idct4(t);else idct1(t,n);
     for(unsigned x=0;x<side;x++)tmp[y*side+x]=t[x];
   }
   unsigned shift=n+2<6?n+2:6;
   for(unsigned x=0;x<side;x++){
-    for(unsigned y=0;y<side;y++)t[y]=tmp[y*side+x];
-    if(type==1||type==3)iadst1(t,n);else idct1(t,n);
+    int32_t nz=0;
+    for(unsigned y=0;y<side;y++){ int32_t v=tmp[y*side+x]; nz|=v; t[y]=v; }
+    if(!nz){ for(unsigned y=0;y<side;y++) out[y*side+x]=0; continue; }
+    if(type==1||type==3)iadst1(t,n);else if(side==4)idct4(t);else idct1(t,n);
     for(unsigned y=0;y<side;y++)out[y*side+x]=round2(t[y],shift);
   }
   return 0;
@@ -230,21 +234,36 @@ int hvr_vp9_inverse_dct(const int32_t *in, int32_t *out, unsigned side) {
     return -1;
   unsigned n = side == 4 ? 2 : side == 8 ? 3 : side == 16 ? 4 : 5;
   int32_t tmp[1024], t[32];
-  for (unsigned i = 0; i < side * side; i++)
-    if (in[i] < -32768 || in[i] > 32767)
-      return -1;
   for (unsigned y = 0; y < side; y++) {
-    for (unsigned x = 0; x < side; x++)
-      t[x] = in[y * side + x];
-    idct1(t, n);
+    const int32_t *row = in + y * side;
+    int32_t nz = 0;
+    for (unsigned x = 0; x < side; x++) {
+      int32_t v = row[x];
+      if (v < -32768 || v > 32767) return -1;
+      nz |= v;
+      t[x] = v;
+    }
+    if (!nz) {
+      for (unsigned x = 0; x < side; x++) tmp[y * side + x] = 0;
+      continue;
+    }
+    if (side == 4) idct4(t); else idct1(t, n);
     for (unsigned x = 0; x < side; x++)
       tmp[y * side + x] = t[x];
   }
   unsigned shift = n + 2 < 6 ? n + 2 : 6;
   for (unsigned x = 0; x < side; x++) {
-    for (unsigned y = 0; y < side; y++)
-      t[y] = tmp[y * side + x];
-    idct1(t, n);
+    int32_t nz = 0;
+    for (unsigned y = 0; y < side; y++) {
+      int32_t v = tmp[y * side + x];
+      nz |= v;
+      t[y] = v;
+    }
+    if (!nz) {
+      for (unsigned y = 0; y < side; y++) out[y * side + x] = 0;
+      continue;
+    }
+    if (side == 4) idct4(t); else idct1(t, n);
     for (unsigned y = 0; y < side; y++)
       out[y * side + x] = round2(t[y], shift);
   }

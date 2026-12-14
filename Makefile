@@ -22,7 +22,9 @@ KNC_ASM_SRCS := knc/runtime/knc_rt.S \
                 knc/asm/mvex_idct.S \
                 knc/asm/mvex_video.S \
                 knc/asm/mvex_audio.S \
-                knc/asm/mvex_celt.S
+                knc/asm/mvex_celt.S \
+                knc/asm/mvex_vp9.S \
+                knc/asm/mvex_vp9_lf.S
 
 KNC_C_SRCS   := knc/runtime/knc_rt.c \
                 knc/src/mvex_tables.c \
@@ -82,6 +84,15 @@ build/mvex_audio.o: knc/asm/mvex_audio.S
 	@mkdir -p build
 	$(PHICLANG) $(KNC_AFLAGS) -c $< -o $@
 build/mvex_celt.o: knc/asm/mvex_celt.S
+	@mkdir -p build
+	$(PHICLANG) $(KNC_AFLAGS) -c $< -o $@
+knc/asm/mvex_vp9_lf.S: tools/gen_mvex_vp9_lf.c
+	$(TCC) -Wall -Werror -run tools/gen_mvex_vp9_lf.c $@
+
+build/mvex_vp9.o: knc/asm/mvex_vp9.S
+	@mkdir -p build
+	$(PHICLANG) $(KNC_AFLAGS) -c $< -o $@
+build/mvex_vp9_lf.o: knc/asm/mvex_vp9_lf.S
 	@mkdir -p build
 	$(PHICLANG) $(KNC_AFLAGS) -c $< -o $@
 

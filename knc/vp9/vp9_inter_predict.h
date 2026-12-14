@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 extern __attribute__((visibility("hidden"))) const int16_t hvr_vp9_subpel[4][16][8];
+extern __attribute__((visibility("hidden"))) const int32_t hvr_vp9_subpel_i32[4][16][8];
 /* Unscaled, 8-bit single-reference prediction. Frame dimensions are visible
  * plane dimensions. Vector components are in eighth-luma-sample units;
  * sub is 0 for luma or 1 for 4:2:0 chroma. Input vectors must already be

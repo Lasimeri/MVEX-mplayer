@@ -24,10 +24,10 @@
 #include "vp9_intertile.h"
 #include "vp9_loopfilter.h"
 
-#define VP9_NUM_TEAMS      10U   /* 10 concurrent GOP teams */
-#define VP9_HELPERS_PER_TM 3U    /* 3 helpers + 1 leader = 4 cores per GOP team (40 cores total!) */
-#define VP9_LOOKAHEAD_GOPS 10U   /* 10 x 300 = 3,000 frames <= 3,400 ring slots! */
-#define VP9_YUV_RING_SLOTS 3400U /* 3,400 x 3.13 MiB = ~10.39 GiB GDDR5 (~56.6s @ 60fps!) */
+#define VP9_NUM_TEAMS      12U   /* 12 concurrent GOP teams (Cores 13..60 = all 48 remaining cores!) */
+#define VP9_HELPERS_PER_TM 3U    /* 3 helpers + 1 leader = 4 cores per GOP team (48 cores total!) */
+#define VP9_LOOKAHEAD_GOPS 12U   /* dynamically capped to ring capacity in mvex_vp9_init */
+#define VP9_YUV_RING_SLOTS 3400U /* up to 3,400 x 3.13 MiB = ~10.39 GiB GDDR5 (~56.6s @ 60fps!) */
 
 /* One self-contained 4-core VP9 GOP decoder context (~35 MiB in GDDR5) */
 struct vp9_gop_ctx {
@@ -104,6 +104,7 @@ struct vp9_engine {
     size_t              frame_bytes;
     uint32_t            num_slots;
     uint32_t            num_ctxs;
+    uint32_t            lookahead_gops;
     struct vp9_gop_ctx *ctxs;
     struct vp9_yuv_slot *slots;
     volatile uint8_t   *gop_state;   /* 0=idle, 1=decoding, 2=decoded */
@@ -196,7 +197,7 @@ static void team_dispatch_and_join(struct vp9_team_disp *d) {
         uint32_t done = __atomic_load_n(&d->done, __ATOMIC_ACQUIRE);
         if (done >= VP9_HELPERS_PER_TM) break;
         int spins = 0;
-        while (spins < 800 && __atomic_load_n(&d->done, __ATOMIC_ACQUIRE) < VP9_HELPERS_PER_TM) {
+        while (spins < 2000 && __atomic_load_n(&d->done, __ATOMIC_ACQUIRE) < VP9_HELPERS_PER_TM) {
             __asm__ volatile("nop" ::: "memory");
             spins++;
         }
@@ -218,6 +219,17 @@ static void vp9_team_helper_entry(void *arg) {
     uint32_t seen_ep = 0;
     for (;;) {
         uint32_t ep = __atomic_load_n(&d->epoch, __ATOMIC_ACQUIRE);
+        if (ep == seen_ep && !__atomic_load_n(&g_vp9.stop_req, __ATOMIC_ACQUIRE)) {
+            int hspins = 0;
+            while (ep == seen_ep && hspins < 4000) {
+                if (__atomic_load_n(&d->shutdown, __ATOMIC_ACQUIRE)) {
+                    knc_sys_exit_thread(0);
+                }
+                __asm__ volatile("nop" ::: "memory");
+                ep = __atomic_load_n(&d->epoch, __ATOMIC_ACQUIRE);
+                hspins++;
+            }
+        }
         while (ep == seen_ep) {
             if (__atomic_load_n(&d->shutdown, __ATOMIC_ACQUIRE)) {
                 knc_sys_exit_thread(0);
@@ -431,16 +443,17 @@ static void vp9_team_decode_gop(struct mvex_media_ctx *ctx, uint32_t tm, uint32_
 
         uint32_t ph = __atomic_load_n(&g_vp9.playhead_frame, __ATOMIC_ACQUIRE);
         uint32_t ph_gop = find_gop_for_frame(ctx, ph);
-        if (gop_id + 1U < ph_gop || gop_id >= ph_gop + VP9_LOOKAHEAD_GOPS) {
+        if (gop_id + 1U < ph_gop || gop_id >= ph_gop + g_vp9.lookahead_gops) {
             __atomic_store_n(&g_vp9.gop_state[gop_id], 0U, __ATOMIC_RELEASE);
             return;
         }
 
         /* Ring protection: never overwrite frames still ahead of playhead! */
+        uint32_t ring_margin = (g_vp9.num_slots > 256U) ? 64U : (g_vp9.num_slots / 4U);
         while (!__atomic_load_n(&g_vp9.stop_req, __ATOMIC_ACQUIRE)) {
             uint32_t cur_ph = __atomic_load_n(&g_vp9.playhead_frame, __ATOMIC_ACQUIRE);
-            if (f < cur_ph + g_vp9.num_slots - 128U) break;
-            knc_sleep_us(4000);
+            if (f < cur_ph + g_vp9.num_slots - ring_margin) break;
+            knc_sleep_us(2000);
         }
         if (__atomic_load_n(&g_vp9.stop_req, __ATOMIC_ACQUIRE)) {
             __atomic_store_n(&g_vp9.gop_state[gop_id], 0U, __ATOMIC_RELEASE);
@@ -507,7 +520,7 @@ static void vp9_team_leader_entry(void *arg) {
                tm < g_vp9.num_ctxs && ctx && g_vp9.ready) {
             uint32_t ph     = __atomic_load_n(&g_vp9.playhead_frame, __ATOMIC_ACQUIRE);
             uint32_t ph_gop = find_gop_for_frame(ctx, ph);
-            uint32_t g_end  = ph_gop + VP9_LOOKAHEAD_GOPS;
+            uint32_t g_end  = ph_gop + g_vp9.lookahead_gops;
             if (g_end > ctx->num_gops) g_end = ctx->num_gops;
 
             int32_t claimed = -1;
@@ -604,7 +617,7 @@ int mvex_vp9_init(struct mvex_media_ctx *ctx) {
     uint32_t ph = (ctx->src_h + 63U) & ~63U;
     size_t y_b  = (size_t)pw * ph;
     size_t uv_b = (size_t)(pw / 2U) * (ph / 2U);
-    size_t fb   = ((y_b + 2U * uv_b) + 63U) & ~(size_t)63U;
+    size_t fb   = ((y_b + 2U * uv_b) + 127U) & ~(size_t)63U; /* +64B tail safety for KNC vloadunpackhd */
 
     g_vp9.media_ctx   = ctx;
     g_vp9.w           = ctx->src_w;
@@ -617,18 +630,35 @@ int mvex_vp9_init(struct mvex_media_ctx *ctx) {
     g_vp9.num_gops    = ctx->num_gops;
     __atomic_store_n(&g_vp9.playhead_frame, 0U, __ATOMIC_RELEASE);
 
+    unsigned mw = (ctx->src_w + 7U) / 8U;
+    unsigned mh = (ctx->src_h + 7U) / 8U;
+    size_t grid_bytes = (size_t)mw * mh * sizeof(struct hvr_vp9_motion_cell);
+    uint64_t ctx_bytes = (uint64_t)sizeof(struct vp9_gop_ctx) + 2ULL * (uint64_t)grid_bytes + 9ULL * (uint64_t)fb;
+
+    /* Probe live free normal-page GDDR5 via SYS_sysinfo so we NEVER OOM other KNC residents */
+    uint64_t free_ram    = knc_free_gddr5_bytes();
+    uint64_t used_vram   = knc_vram_used_bytes();
+    uint64_t cap_12g     = (11ULL << 30) + (256ULL << 20);
+    uint64_t budget_rem  = (used_vram < cap_12g) ? (cap_12g - used_vram) : 0ULL;
+    uint64_t os_headroom = 384ULL << 20;
+    uint64_t free_rem    = (free_ram > os_headroom) ? (free_ram - os_headroom) : (96ULL << 20);
+    uint64_t avail_total = (free_ram > 0ULL && free_rem < budget_rem) ? free_rem : budget_rem;
+
     uint32_t nctx = VP9_NUM_TEAMS;
     if (nctx > ctx->num_gops) nctx = ctx->num_gops;
-    if (nctx == 0) nctx = 1;
+    /* Keep team reference pools <= 25% of available GDDR5 so ring retains ample lookahead */
+    if (ctx_bytes > 0ULL) {
+        uint64_t max_ctx_mem = avail_total / 4ULL;
+        uint32_t max_ctx = (uint32_t)(max_ctx_mem / ctx_bytes);
+        if (max_ctx < 2U) max_ctx = 2U;
+        if (nctx > max_ctx) nctx = max_ctx;
+    }
+    if (nctx == 0U) nctx = 1U;
     g_vp9.num_ctxs  = nctx;
     g_vp9.ctxs      = (struct vp9_gop_ctx *)knc_vram_alloc_media((size_t)nctx * sizeof(struct vp9_gop_ctx));
     g_vp9.gop_state = (volatile uint8_t *)knc_vram_alloc_media((size_t)ctx->num_gops + 64U);
     if (!g_vp9.ctxs || !g_vp9.gop_state) return -1;
     knc_memzero((void *)g_vp9.gop_state, (size_t)ctx->num_gops + 64U);
-
-    unsigned mw = (ctx->src_w + 7U) / 8U;
-    unsigned mh = (ctx->src_h + 7U) / 8U;
-    size_t grid_bytes = (size_t)mw * mh * sizeof(struct hvr_vp9_motion_cell);
 
     for (uint32_t c = 0; c < nctx; c++) {
         knc_memzero(&g_vp9.ctxs[c], sizeof(struct vp9_gop_ctx));
@@ -641,17 +671,28 @@ int mvex_vp9_init(struct mvex_media_ctx *ctx) {
         }
     }
 
-    /* Allocate 3,400-slot (~10.4 GiB) GDDR5 rolling YUV420 decoded frame ring! */
+    /* Allocate GDDR5 rolling YUV420 decoded frame ring dynamically within live free GDDR5 */
+    uint64_t spent_ctx = (uint64_t)nctx * ctx_bytes + (uint64_t)ctx->num_gops + 4096ULL;
+    uint64_t ring_budget = (avail_total > spent_ctx) ? (avail_total - spent_ctx) : (64ULL * (uint64_t)fb);
     uint32_t nslots = VP9_YUV_RING_SLOTS;
     if (nslots > ctx->num_vframes) nslots = ctx->num_vframes;
-    uint64_t avail = (11ULL << 30) + (256ULL << 20); /* up to 11.25 GiB of 12 GiB budget */
-    if (knc_vram_used_bytes() < avail) {
-        uint64_t max_s = (avail - knc_vram_used_bytes()) / fb;
-        if (nslots > max_s) nslots = (uint32_t)max_s;
-    } else {
-        nslots = 128U;
-    }
+    uint64_t max_s = ring_budget / (uint64_t)(fb + sizeof(struct vp9_yuv_slot));
+    if (nslots > max_s) nslots = (uint32_t)max_s;
     if (nslots < 64U) nslots = 64U;
+
+    uint32_t avg_gop = (ctx->num_gops > 0U) ? ((ctx->num_vframes + ctx->num_gops - 1U) / ctx->num_gops) : 300U;
+    if (avg_gop < 32U) avg_gop = 32U;
+    uint32_t la = (nslots + avg_gop - 1U) / avg_gop + 1U;
+    if (la < 2U) la = 2U;
+    if (la > nctx) la = nctx;
+    g_vp9.lookahead_gops = la;
+
+    knc_log_str("[MVEX-VP9] free_gddr5_mib="); knc_log_u64(free_ram >> 20);
+    knc_log_str(" teams="); knc_log_u64(nctx);
+    knc_log_str(" ring_slots="); knc_log_u64(nslots);
+    knc_log_str(" ring_mib="); knc_log_u64(((uint64_t)nslots * (uint64_t)fb) >> 20);
+    knc_log_str(" lookahead_gops="); knc_log_u64(la);
+    knc_log_nl();
 
     g_vp9.num_slots = nslots;
     g_vp9.slots = (struct vp9_yuv_slot *)knc_vram_alloc_media((size_t)nslots * sizeof(struct vp9_yuv_slot));
@@ -791,4 +832,8 @@ uint32_t mvex_vp9_cached_frames(void) {
         if (__atomic_load_n(&g_vp9.slots[i].frame_tag, __ATOMIC_RELAXED) >= 0) c++;
     }
     return c;
+}
+
+uint32_t mvex_vp9_ring_slots(void) {
+    return g_vp9.ready ? g_vp9.num_slots : 0U;
 }

@@ -29,6 +29,24 @@ struct knc_timespec {
     int64_t tv_nsec;
 };
 
+struct knc_sysinfo {
+    int64_t  uptime;
+    uint64_t loads[3];
+    uint64_t totalram;
+    uint64_t freeram;
+    uint64_t sharedram;
+    uint64_t bufferram;
+    uint64_t totalswap;
+    uint64_t freeswap;
+    uint16_t procs;
+    uint16_t pad;
+    uint32_t pad2;
+    uint64_t totalhigh;
+    uint64_t freehigh;
+    uint32_t mem_unit;
+    uint8_t  _pad_tail[16];
+};
+
 int64_t knc_sys_openat(int dirfd, const char *path, int flags, int mode);
 int64_t knc_sys_close(int fd);
 int64_t knc_sys_read(int fd, void *buf, size_t len);
@@ -40,10 +58,14 @@ int64_t knc_sys_nanosleep(const struct knc_timespec *req, struct knc_timespec *r
 int64_t knc_sys_futex(volatile uint32_t *uaddr, int op, uint32_t val,
                       const struct knc_timespec *timeout);
 int64_t knc_sys_getpid(void);
+int64_t knc_sys_sysinfo(struct knc_sysinfo *info);
 int64_t knc_sys_sched_setaffinity(int pid, size_t cpusetsize, const void *mask);
 int64_t knc_sys_clone_thread(void (*fn)(void *), void *stack_top, void *arg);
 void    knc_sys_exit_group(int code) __attribute__((noreturn));
 void    knc_sys_exit_thread(int code) __attribute__((noreturn));
+
+/* Live free normal-page GDDR5 memory reported by Linux SYS_sysinfo */
+uint64_t knc_free_gddr5_bytes(void);
 
 /* Monotonic clocks */
 uint64_t knc_now_us(void);
