@@ -391,21 +391,33 @@ static void render_and_publish_viz(volatile struct mvex_shm_hdr *hdr, uint8_t *s
     publish_video_frame(hdr, shm_base, g_viz_fb, w, h, w, tick, pts_us, t0, ops);
 }
 
-/* Pump one audio block via 512-bit MVEX DSP (paced cleanly to playback clock!) */
+/* Audio-master clock PLL state (locks KNC video to host 48 kHz DAC despite -4335 ppm KNC clock skew!) */
+struct audio_master_sync {
+    uint64_t ring_start_wbyte;   /* audio_write_byte at start of current playback segment */
+    uint64_t stream_start_us;    /* audio stream timestamp (us) corresponding to ring_start_wbyte */
+    uint64_t dac_last_rbyte;     /* last observed host cpal audio_read_byte */
+    uint64_t dac_anchor_us;      /* smoothed audio-master timestamp (us) at dac_anchor_knc_us */
+    uint64_t dac_anchor_knc_us;  /* KNC monotonic us when dac_anchor_us was last updated */
+    uint64_t last_elapsed_us;    /* monotonic clamp so PLL nudge never steps video backward */
+    uint32_t dac_seen_first;     /* 1 once host cpal has consumed at least one block */
+    uint32_t active;             /* 1 when audio-master clock is armed */
+};
+
+/* Pump one audio block via 512-bit MVEX DSP (paced strictly by PCIe ring occupancy -> 0 underruns!) */
+#define MVEX_AUD_TARGET_BYTES  30720ULL /* 160 ms @ 48 kHz stereo i16 (8 Opus packets) */
+#define MVEX_AUD_PREFILL_BYTES 23040ULL /* 120 ms pre-fill before MVEX_STATE_PLAYING (6 Opus packets) */
+#define MVEX_AUD_LOW_WATER     11520ULL /* 60 ms: never defer audio below this watermark */
+
 static int pump_audio_block(volatile struct mvex_shm_hdr *hdr, uint8_t *shm_base,
-                            uint64_t *src_pos_q16, uint64_t elapsed_ms) {
+                            uint64_t *src_pos_q16, uint64_t max_buf_bytes) {
     if (!g_media.has_audio || g_media.total_audio_frames == 0) return 0;
 
     uint64_t wbyte = __atomic_load_n(&hdr->audio_write_byte, __ATOMIC_RELAXED);
     uint64_t rbyte = __atomic_load_n(&hdr->audio_read_byte, __ATOMIC_ACQUIRE);
     uint64_t buffered = (wbyte >= rbyte) ? (wbyte - rbyte) : 0ULL;
-    if (buffered >= (192U * 1024U)) return 0;
+    if (buffered >= max_buf_bytes) return 0;
 
-    /* Real-time audio pacing: never run more than 250 ms ahead of playback clock */
     uint64_t src_idx = *src_pos_q16 >> 16;
-    uint64_t aud_ms  = (g_media.audio_rate > 0) ? ((src_idx * 1000ULL) / g_media.audio_rate) : 0ULL;
-    if (aud_ms > elapsed_ms + 250ULL) return 0;
-
     uint32_t out_frames = AUD_CHUNK_FRAMES;
     uint64_t t0 = knc_now_us();
 
@@ -493,6 +505,104 @@ static int pump_audio_block(volatile struct mvex_shm_hdr *hdr, uint8_t *shm_base
     hdr->mvex_vec_ops_total       += (g_media.fmt == MVEX_FMT_WEBM) ? 58000ULL : 4800ULL;
     __atomic_store_n(&hdr->audio_write_byte, wbyte + chunk_bytes, __ATOMIC_RELEASE);
     return 1;
+}
+
+/* Flush stale ring bytes, run RFC 6716 Opus seek preroll (4 pkts = 80 ms), pre-fill 120 ms,
+ * and arm the Audio-Master PLL clock BEFORE setting hdr->play_state = MVEX_STATE_PLAYING! */
+static void prefill_audio_for_play(volatile struct mvex_shm_hdr *hdr, uint8_t *shm_base,
+                                   uint64_t target_us, uint64_t *aud_pos_q16,
+                                   struct audio_master_sync *async) {
+    knc_memzero(async, sizeof(*async));
+    if (!g_media.has_audio || g_media.audio_rate == 0 || g_media.total_audio_frames == 0) {
+        return;
+    }
+
+    /* Ring flush: host cpal is gated off whenever play_state != MVEX_STATE_PLAYING */
+    uint64_t wb = __atomic_load_n(&hdr->audio_write_byte, __ATOMIC_RELAXED);
+    __atomic_store_n(&hdr->audio_read_byte, wb, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+
+    uint64_t s = (target_us * (uint64_t)g_media.audio_rate) / 1000000ULL;
+    if (s >= g_media.total_audio_frames) s = 0ULL;
+
+    uint64_t aligned_us = target_us;
+    if (g_media.fmt == MVEX_FMT_WEBM && g_media.num_aframes > 0) {
+        uint32_t pkt_idx = (uint32_t)(s / 960ULL);
+        if (pkt_idx >= g_media.num_aframes) pkt_idx = 0U;
+        mvex_opus_celt_reset();
+        /* RFC 6716 seek_preroll (3840 samples = 4 packets = 80 ms) warms up CELT MDCT overlap */
+        uint32_t pre_start = (pkt_idx >= 4U) ? (pkt_idx - 4U) : 0U;
+        for (uint32_t p = pre_start; p < pkt_idx; p++) {
+            const struct mvex_chunk_ref *aref = &g_media.aframes[p];
+            mvex_opus_celt_decode_packet(g_media.file_data + aref->offset, aref->size,
+                                         g_aud_res_l, g_aud_res_r);
+        }
+        *aud_pos_q16 = ((uint64_t)pkt_idx * 960ULL) << 16;
+        aligned_us   = ((uint64_t)pkt_idx * 960ULL * 1000000ULL) / MVEX_AUDIO_OUT_RATE;
+    } else {
+        *aud_pos_q16 = s << 16;
+        aligned_us   = (s * 1000000ULL) / (uint64_t)g_media.audio_rate;
+    }
+
+    async->ring_start_wbyte  = wb;
+    async->stream_start_us   = aligned_us;
+    async->dac_last_rbyte    = wb;
+    async->dac_anchor_us     = aligned_us;
+    async->dac_anchor_knc_us = knc_now_us();
+    async->last_elapsed_us   = aligned_us;
+    async->dac_seen_first    = 0U;
+    async->active            = 1U;
+
+    /* Pre-fill 120 ms (6 Opus packets = 23,040 B) so cpal NEVER hits 0 on playback start/seek! */
+    for (int k = 0; k < 8; k++) {
+        if (pump_audio_block(hdr, shm_base, aud_pos_q16, MVEX_AUD_PREFILL_BYTES) <= 0) break;
+    }
+    async->dac_anchor_knc_us = knc_now_us();
+}
+
+/* Compute smooth, zero-drift playback clock (us) locked to host 48 kHz DAC consumption */
+static uint64_t compute_master_elapsed_us(volatile struct mvex_shm_hdr *hdr,
+                                          struct audio_master_sync *async,
+                                          uint64_t play_base_us, uint64_t play_start_us,
+                                          uint64_t now_us) {
+    uint64_t wall_us = play_base_us + (now_us - play_start_us);
+    if (!async->active) return wall_us;
+
+    uint64_t rbyte = __atomic_load_n(&hdr->audio_read_byte, __ATOMIC_ACQUIRE);
+    if (rbyte > async->dac_last_rbyte) {
+        async->dac_last_rbyte = rbyte;
+        uint64_t played_bytes = (rbyte >= async->ring_start_wbyte)
+                                    ? (rbyte - async->ring_start_wbyte) : 0ULL;
+        uint64_t dac_us = async->stream_start_us +
+                          (played_bytes * 1000000ULL) / ((uint64_t)MVEX_AUDIO_OUT_RATE * 4ULL);
+        if (!async->dac_seen_first) {
+            async->dac_anchor_us     = dac_us;
+            async->dac_anchor_knc_us = now_us;
+            async->dac_seen_first    = 1U;
+        } else {
+            uint64_t pred_us = async->dac_anchor_us + (now_us - async->dac_anchor_knc_us);
+            int64_t err_us   = (int64_t)dac_us - (int64_t)pred_us;
+            if (err_us > 150000LL || err_us < -150000LL) {
+                async->dac_anchor_us = dac_us;
+            } else {
+                int64_t next_a = (int64_t)pred_us + (err_us / 8LL);
+                async->dac_anchor_us = (next_a > 0LL) ? (uint64_t)next_a : 0ULL;
+            }
+            async->dac_anchor_knc_us = now_us;
+        }
+    }
+
+    /* Fall back cleanly to monotonic wall clock if headless (no cpal audio sink draining ring) */
+    if (!async->dac_seen_first || (now_us - async->dac_anchor_knc_us) > 300000ULL) {
+        if (wall_us < async->last_elapsed_us) wall_us = async->last_elapsed_us;
+        async->last_elapsed_us = wall_us;
+        return wall_us;
+    }
+
+    uint64_t el = async->dac_anchor_us + (now_us - async->dac_anchor_knc_us);
+    if (el < async->last_elapsed_us) el = async->last_elapsed_us;
+    async->last_elapsed_us = el;
+    return el;
 }
 
 int knc_main(int argc, char **argv) {
@@ -588,6 +698,8 @@ int knc_main(int argc, char **argv) {
     uint32_t  fps_win_cnt    = 0;
     struct staged_video_frame staged;
     knc_memzero(&staged, sizeof(staged));
+    struct audio_master_sync aud_sync;
+    knc_memzero(&aud_sync, sizeof(aud_sync));
 
     for (;;) {
         hdr->card_heartbeat++;
@@ -714,6 +826,7 @@ int knc_main(int argc, char **argv) {
                         state = MVEX_STATE_BUFFERING;
                         hdr->play_state = state;
                     } else {
+                        prefill_audio_for_play(hdr, shm, play_base_us, &aud_pos_q16, &aud_sync);
                         play_start_us = knc_now_us();
                         state = MVEX_STATE_PLAYING;
                         hdr->play_state = state;
@@ -723,7 +836,8 @@ int knc_main(int argc, char **argv) {
             } else if (kind == MVEX_CMD_PAUSE) {
                 if (state == MVEX_STATE_PLAYING || state == MVEX_STATE_BUFFERING) {
                     if (state == MVEX_STATE_PLAYING) {
-                        play_base_us += (knc_now_us() - play_start_us);
+                        play_base_us = compute_master_elapsed_us(hdr, &aud_sync,
+                                                                 play_base_us, play_start_us, knc_now_us());
                     }
                     staged.valid = 0U;
                     state = MVEX_STATE_PAUSED;
@@ -734,18 +848,28 @@ int knc_main(int argc, char **argv) {
                 aud_pos_q16 = 0;
                 play_base_us = 0;
                 staged.valid = 0U;
+                aud_sync.active = 0U;
                 hdr->cur_pos_ms = 0;
                 hdr->cur_frame  = 0;
                 state = (g_media.fmt != MVEX_FMT_NONE) ? MVEX_STATE_READY : MVEX_STATE_IDLE;
                 hdr->play_state = state;
+                uint64_t wb_s = __atomic_load_n(&hdr->audio_write_byte, __ATOMIC_RELAXED);
+                __atomic_store_n(&hdr->audio_read_byte, wb_s, __ATOMIC_RELEASE);
             } else if (kind == MVEX_CMD_SEEK_MS) {
                 if (g_media.fmt != MVEX_FMT_NONE) {
                     uint64_t target_ms = a0;
                     if (target_ms > hdr->total_duration_ms) target_ms = hdr->total_duration_ms;
+                    int was_playing = (state == MVEX_STATE_PLAYING || state == MVEX_STATE_BUFFERING);
+                    /* Gate host cpal off during seek flush + Opus preroll so zero stale clicks escape */
+                    if (was_playing) {
+                        hdr->play_state = MVEX_STATE_BUFFERING;
+                        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                    }
                     play_base_us  = target_ms * 1000ULL;
                     play_start_us = knc_now_us();
                     staged.valid  = 0U;
                     hdr->cur_pos_ms = target_ms;
+                    int need_buf = 0;
                     if (g_media.has_video && g_media.fps_den > 0) {
                         uint64_t f = (target_ms * g_media.fps_num) / ((uint64_t)g_media.fps_den * 1000ULL);
                         if (f >= g_media.num_vframes) f = g_media.num_vframes - 1U;
@@ -753,15 +877,22 @@ int knc_main(int argc, char **argv) {
                         if (g_media.fmt == MVEX_FMT_WEBM) {
                             mvex_vp9_set_playhead(&g_media, cur_frame);
                             uint32_t want = compute_preroll_target(&g_media, cur_frame);
-                            if (state == MVEX_STATE_PLAYING && want > 0U &&
+                            if (was_playing && want > 0U &&
                                 mvex_vp9_contiguous_ready(cur_frame, want) < want) {
-                                state = MVEX_STATE_BUFFERING;
-                                hdr->play_state = state;
+                                need_buf = 1;
                             }
                         }
                         render_and_publish_video(hdr, shm, cur_frame, target_ms * 1000ULL, &last_pub_frame, 1);
                     }
-                    if (g_media.has_audio && g_media.audio_rate > 0) {
+                    if (need_buf) {
+                        state = MVEX_STATE_BUFFERING;
+                        hdr->play_state = state;
+                    } else if (was_playing) {
+                        prefill_audio_for_play(hdr, shm, play_base_us, &aud_pos_q16, &aud_sync);
+                        play_start_us = knc_now_us();
+                        state = MVEX_STATE_PLAYING;
+                        hdr->play_state = state;
+                    } else if (g_media.has_audio && g_media.audio_rate > 0) {
                         uint64_t s = (target_ms * g_media.audio_rate) / 1000ULL;
                         if (s >= g_media.total_audio_frames) s = g_media.total_audio_frames - 1ULL;
                         aud_pos_q16 = s << 16;
@@ -805,13 +936,8 @@ int knc_main(int argc, char **argv) {
             hdr->vram_cached_frames = ctot;
             format_buffer_status(hdr->status_text, sizeof(hdr->status_text), ready, want, ctot);
             if (ready >= want) {
-                /* Align audio & video clocks to 0.0 ms drift and launch LOCKED 60.0 FPS! */
-                if (g_media.has_audio && g_media.audio_rate > 0) {
-                    uint64_t s = ((play_base_us / 1000ULL) * g_media.audio_rate) / 1000ULL;
-                    if (s >= g_media.total_audio_frames) s = 0;
-                    aud_pos_q16 = s << 16;
-                    if (g_media.fmt == MVEX_FMT_WEBM) mvex_opus_celt_reset();
-                }
+                /* Flush stale audio, run 80ms Opus preroll, pre-fill 120ms, arm Audio-Master PLL! */
+                prefill_audio_for_play(hdr, shm, play_base_us, &aud_pos_q16, &aud_sync);
                 play_start_us = knc_now_us();
                 fps_win_us    = play_start_us;
                 fps_win_cnt   = 0;
@@ -823,23 +949,30 @@ int knc_main(int argc, char **argv) {
             knc_sleep_us(2000);
         } else if (state == MVEX_STATE_PLAYING) {
             uint64_t now_us     = knc_now_us();
-            uint64_t elapsed_us = play_base_us + (now_us - play_start_us);
+            uint64_t elapsed_us = compute_master_elapsed_us(hdr, &aud_sync,
+                                                            play_base_us, play_start_us, now_us);
             uint64_t elapsed_ms = elapsed_us / 1000ULL;
             hdr->cur_pos_ms = elapsed_ms;
 
             int aud_eof = 0;
             if (g_media.has_audio) {
-                /* Avoid decoding a 1.26 ms audio packet right before an imminent video flip */
+                /* Keep ring filled to 160 ms strictly by host DAC consumption (0 clock-skew underruns!) */
+                uint64_t wb = __atomic_load_n(&hdr->audio_write_byte, __ATOMIC_RELAXED);
+                uint64_t rb = __atomic_load_n(&hdr->audio_read_byte, __ATOMIC_ACQUIRE);
+                uint64_t buffered = (wb >= rb) ? (wb - rb) : 0ULL;
                 int defer_aud = 0;
-                if (staged.valid && g_media.has_video && g_media.fps_num > 0) {
+                if (buffered >= MVEX_AUD_LOW_WATER && staged.valid && g_media.has_video && g_media.fps_num > 0) {
                     uint64_t fnum = (uint64_t)g_media.fps_num;
                     uint64_t fden = g_media.fps_den ? (uint64_t)g_media.fps_den : 1ULL;
                     uint64_t due_us = ((uint64_t)staged.frame_idx * fden * 1000000ULL) / fnum;
                     if (elapsed_us + 2500ULL >= due_us) defer_aud = 1;
                 }
                 if (!defer_aud) {
-                    int pr = pump_audio_block(hdr, shm, &aud_pos_q16, elapsed_ms);
-                    if (pr < 0) aud_eof = 1;
+                    for (int ap = 0; ap < 2; ap++) {
+                        int pr = pump_audio_block(hdr, shm, &aud_pos_q16, MVEX_AUD_TARGET_BYTES);
+                        if (pr < 0) { aud_eof = 1; break; }
+                        if (pr == 0) break;
+                    }
                 }
             }
 
@@ -849,14 +982,18 @@ int knc_main(int argc, char **argv) {
                 uint64_t target_f = (elapsed_us * fnum) / (fden * 1000000ULL);
                 if (target_f >= g_media.num_vframes) {
                     if (g_params.loop_enable) {
-                        play_start_us = now_us;
-                        play_base_us  = 0;
-                        cur_frame     = 0;
+                        hdr->play_state = MVEX_STATE_BUFFERING;
+                        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                        knc_sleep_us(500);
+                        play_start_us  = now_us;
+                        play_base_us   = 0;
+                        cur_frame      = 0;
                         last_pub_frame = -1;
-                        staged.valid  = 0U;
-                        aud_pos_q16   = 0;
-                        target_f      = 0;
-                        elapsed_us    = 0;
+                        staged.valid   = 0U;
+                        target_f       = 0;
+                        elapsed_us     = 0;
+                        prefill_audio_for_play(hdr, shm, 0ULL, &aud_pos_q16, &aud_sync);
+                        hdr->play_state = MVEX_STATE_PLAYING;
                     } else {
                         state = MVEX_STATE_EOF;
                         hdr->play_state = state;
@@ -906,7 +1043,8 @@ int knc_main(int argc, char **argv) {
 
                 /* Microsecond-exact sleep / brief spin to hit next frame boundary cleanly */
                 if (staged.valid) {
-                    uint64_t cur_el = play_base_us + (post_us - play_start_us);
+                    uint64_t cur_el = compute_master_elapsed_us(hdr, &aud_sync,
+                                                                play_base_us, play_start_us, post_us);
                     uint64_t due_us = ((uint64_t)staged.frame_idx * fden * 1000000ULL) / fnum;
                     if (cur_el < due_us) {
                         uint64_t rem = due_us - cur_el;

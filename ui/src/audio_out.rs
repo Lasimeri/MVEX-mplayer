@@ -7,7 +7,7 @@ use std::sync::Arc;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
 
-use crate::proto::{MVEX_AUDIO_OUT_CH, MVEX_AUDIO_OUT_RATE};
+use crate::proto::{MVEX_AUDIO_OUT_CH, MVEX_AUDIO_OUT_RATE, MVEX_STATE_PLAYING};
 use crate::shm_client::ShmClient;
 
 pub struct AudioPresenter {
@@ -43,6 +43,12 @@ impl AudioPresenter {
             device.build_output_stream(
                 &cfg,
                 move |data: &mut [i16], _| {
+                    if shm_c.play_state() != MVEX_STATE_PLAYING {
+                        for s in data.iter_mut() {
+                            *s = 0;
+                        }
+                        return;
+                    }
                     let got = shm_c.read_audio_i16(data);
                     for s in &mut data[got..] {
                         *s = 0;
@@ -57,6 +63,12 @@ impl AudioPresenter {
             device.build_output_stream(
                 &cfg,
                 move |data: &mut [f32], _| {
+                    if shm_c.play_state() != MVEX_STATE_PLAYING {
+                        for s in data.iter_mut() {
+                            *s = 0.0;
+                        }
+                        return;
+                    }
                     if scratch.len() < data.len() {
                         scratch.resize(data.len(), 0);
                     }

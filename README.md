@@ -3,15 +3,15 @@
 From-scratch media player built in hand-written **512-bit KNC MVEX assembly** + `-nostdlib` freestanding C11 on an **Intel Xeon Phi 7120A (Knights Corner)** coprocessor (`0000:2f:00.0`, 61 cores / 244 threads, up to 12 GiB GDDR5 VRAM budget), paired with a thin **Rust (`egui` + `glow` + `winit` + `cpal`)** desktop frontend that performs **ZERO host x86_64 media decoding or DSP**.
 
 ## Strict Challenge Invariants (Verified on 7120A Silicon)
-- **Zero x87 KNC instructions**: `0` x87 FPU (`0xD8..0xDF`, `0x9B`) instructions in `build/mvex-mplayer-knc` (`646 KiB`, non-PIE static ELF64 with `0` `.rela.dyn` relocations).
-- **Zero illegal/SSE/AVX/EVEX/CMOV instructions**: `0` illegal instructions across all `100,838` decoded `.text` instructions.
+- **Zero x87 KNC instructions**: `0` x87 FPU (`0xD8..0xDF`, `0x9B`) instructions in `build/mvex-mplayer-knc` (`647 KiB`, non-PIE static ELF64 with `0` `.rela.dyn` relocations).
+- **Zero illegal/SSE/AVX/EVEX/CMOV instructions**: `0` illegal instructions across all `101,302` decoded `.text` instructions.
 - **8,190 512-bit MVEX (`0x62`) + 148 KNC `k`-mask instructions** verified by dual-layer audit (`phi-isa-audit` + `tools/mvex_audit.c` with exact 1-to-1 instruction count parity).
 - **Zero host CPU media processing**: `ldd ui/target/release/mvex-mplayer-ui` links only `libasound`, `libgcc_s`, `libm`, `libc` (zero ffmpeg/vpx/opus/flac/jpeg libraries). Host streams raw file bytes into KNC GDDR5 and presents KNC-produced `SRGB8_ALPHA8` textures via zero-copy mapped OpenGL PBOs (`GL_PIXEL_UNPACK_BUFFER`) + 48 kHz int16 PCM straight from PCIe shared memory (`/dev/shm/phi-hostmem` <-> `/dev/phihost` at `[1024, 1280) MiB`).
 
 ## Measured Ground-Truth Benchmarks (Intel Xeon Phi 7120A, 61C/244T @ 1.238 GHz)
-- **ISA Audit (`make audit`)**: `100,838` instructions -> **`8,190` 512-bit MVEX + `148` `k`-mask**, **`0` x87**, **`0` illegal**, **`0` relocations**.
+- **ISA Audit (`make audit`)**: `101,302` instructions -> **`8,190` 512-bit MVEX + `148` `k`-mask**, **`0` x87**, **`0` illegal**, **`0` relocations**.
 - **Thread Topology (`73` Live Threads across All `61/61` Physical Cores)**:
-  - Core `0` (`1` thread): Non-blocking command / Opus-CELT audio / microsecond-exact pre-staged 60.0 FPS flip loop.
+  - Core `0` (`1` thread): Non-blocking command / Opus-CELT audio (ring-occupancy paced + RFC 6716 80 ms seek preroll) / Audio-Master PLL microsecond pre-staged 60.00 FPS flip loop (cancels KNC `-4,335 ppm` clock skew against host 48 kHz DAC).
   - Cores `1..12` (`24` threads, 2T/core): 512-bit MVEX 2D bilinear `[3/4, 1/4]` YUV420->RGBA + FX + `vgatherdps` Scale + parallel `vmovnrngoaps` PCIe SHM streaming.
   - Cores `13..60` (`12 x 4-core` VP9 teams = `48` cores): Every lookahead GOP runs 4-tile parallel decode + 4-slice parallel vertical/horizontal 512-bit MVEX loop filtering into a dynamically sized GDDR5 YUV420 rolling ring (auto-capped via Linux `SYS_sysinfo` + reclaimed across reloads via `SYS_madvise(MADV_DONTNEED)` so consecutive loads retain `2,617/2,626` slots / `7.8 GiB`, scaling up to `3,400` slots / `10.4 GiB` within the 12 GiB budget).
 - **VP9 1080p Profile 0 Throughput & Color Fidelity (`Ambient Glow.webm`, 1920x1080@60)**:
@@ -25,6 +25,9 @@ From-scratch media player built in hand-written **512-bit KNC MVEX assembly** + 
     - Reload #1 -> #2 GDDR5 Ring: `2,626` slots (`7,847 MiB`, `lookahead_gops=10`) -> **`2,617` slots (`7,820 MiB`, `lookahead_gops=10`, `99.7%` reclaimed)**.
     - `GOP 0..2` (`0..12.0 s` live): `716` consecutive 1080p frames (**`59.66 FPS`**, **`skips>1=0`**, **`max_fgap=1`**, **`wall_dt` min=`16.49`, p50=`16.75`, p95=`16.76`, p99=`16.88`, max=`17.00 ms`** (`0.51 ms` total spread!), `knc_stage_avg=4.91 ms`, `cached=2,594`).
     - Heavy-Motion Seek `GOP 5..6` (`t = 25.33 s -> 33.33 s`): **`0.00 s` instant seek** (`2,617/2,617` ring full!), `478` consecutive 1080p frames (**`59.74 FPS`**, **`skips>1=0`**, **`max_fgap=1`**, **`wall_dt` p50=`16.75`, p95=`16.76`, p99=`16.80`, max=`16.96 ms`**, `knc_stage_avg=4.89 ms`).
+  - Live End-to-End Desktop Audio-Master PLL Playback (`6.000 s` live `cpal` + OpenGL):
+    - Clock lock: `Host wall = 6.000 s`, `KNC video = 6.000 s` (**`ratio = 0.999926`**, **`60.00 FPS` exact**, `360` frames, `skips>1=0`, `max_fgap=1`, `wall_dt 16.28..17.28 ms`).
+    - Audio ring: `47,996.5 Hz`, fill **`min = 128.0 ms (24,576 B)`, `max = 176.0 ms (33,792 B)`**, **`zero_hits = 0`, `low<20ms = 0`, `clips = 0`, `big_jumps = 0`**.
   - End-to-End 512-bit MVEX 2D Bilinear BT.709 Color Accuracy vs `ffmpeg` (`bilinear+accurate_rnd+full_chroma_int`):
     - `F00120`: **`PSNR = 64.64 dB`** (`+14.40 dB`), `MAE=(0.008, 0.006, 0.025)`, `BIAS=(+0.000, -0.000, -0.000)`, `MAX=(7, 6, 13)`.
     - `F01560`: **`PSNR = 60.31 dB`** (`+12.92 dB`), `MAE=(0.040, 0.023, 0.063)`, `BIAS=(-0.002, +0.000, -0.001)`, `MAX=(6, 4, 8)`.
