@@ -144,6 +144,7 @@ static uint8_t *g_vram_base = (uint8_t *)0;
 static uint64_t g_vram_cap  = 0;
 static uint64_t g_vram_perm_end = 0;
 static uint64_t g_vram_cur  = 0;
+static uint64_t g_vram_high_water = 0;
 
 int knc_vram_init(uint64_t budget_bytes) {
     void *p = knc_sys_mmap((void *)0, (size_t)budget_bytes,
@@ -157,6 +158,7 @@ int knc_vram_init(uint64_t budget_bytes) {
     g_vram_cap  = budget_bytes;
     g_vram_perm_end = 0;
     g_vram_cur  = 0;
+    g_vram_high_water = 0;
     return 0;
 }
 
@@ -181,11 +183,21 @@ void *knc_vram_alloc_media(size_t bytes) {
     if (!g_vram_base || g_vram_cur + sz > g_vram_cap) return (void *)0;
     void *ptr = g_vram_base + g_vram_cur;
     g_vram_cur += sz;
+    if (g_vram_cur > g_vram_high_water) g_vram_high_water = g_vram_cur;
     return ptr;
 }
 
 void knc_vram_reset_media(void) {
+    if (g_vram_base && g_vram_high_water > g_vram_perm_end) {
+        uint64_t pg_start = (g_vram_perm_end + 4095ULL) & ~4095ULL;
+        uint64_t pg_end   = (g_vram_high_water + 4095ULL) & ~4095ULL;
+        if (pg_end > (g_vram_cap & ~4095ULL)) pg_end = g_vram_cap & ~4095ULL;
+        if (pg_end > pg_start) {
+            knc_sys_madvise(g_vram_base + pg_start, (size_t)(pg_end - pg_start), KNC_MADV_DONTNEED);
+        }
+    }
     g_vram_cur = g_vram_perm_end;
+    g_vram_high_water = g_vram_perm_end;
 }
 
 uint64_t knc_vram_used_bytes(void) {

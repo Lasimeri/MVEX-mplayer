@@ -267,13 +267,24 @@ impl ShmClient {
         }
     }
 
-    /// Reads the latest ready-to-present RGBA8888 frame produced by KNC into `dst_rgba`.
-    /// Returns `Some(header)` only when a newer frame than `last_seq` is ready.
-    pub fn fetch_latest_video(
-        &self,
-        last_seq: u64,
-        dst_rgba: &mut Vec<u8>,
-    ) -> Option<MvexVideoSlotHdr> {
+    #[inline]
+    pub fn latest_video_seq(&self) -> u64 {
+        unsafe {
+            fence(Ordering::Acquire);
+            ptr::read_volatile(&(*self.hdr()).video_latest_seq)
+        }
+    }
+
+    #[inline]
+    pub fn play_state(&self) -> u32 {
+        unsafe {
+            fence(Ordering::Acquire);
+            ptr::read_volatile(&(*self.hdr()).play_state)
+        }
+    }
+
+    /// Peeks the header of the latest KNC video slot without copying pixels.
+    pub fn peek_latest_video_hdr(&self, last_seq: u64) -> Option<MvexVideoSlotHdr> {
         unsafe {
             fence(Ordering::Acquire);
             let h = self.hdr();
@@ -281,29 +292,65 @@ impl ShmClient {
             if seq == 0 || seq == last_seq {
                 return None;
             }
-            let slot = (ptr::read_volatile(&(*h).video_latest_slot) as usize) % MVEX_VIDEO_SLOTS;
+            let slot = (seq as usize) % MVEX_VIDEO_SLOTS;
             let slot_ptr = self.base.add(MVEX_OFF_VIDEO_RING + slot * MVEX_VIDEO_SLOT_SIZE);
             let sh = ptr::read_volatile(slot_ptr as *const MvexVideoSlotHdr);
-            if sh.width == 0 || sh.height == 0 || sh.stride == 0 {
+            if sh.seq != seq || sh.width == 0 || sh.height == 0 || sh.stride == 0 {
+                return None;
+            }
+            Some(sh)
+        }
+    }
+
+    /// Copies the tightly packed RGBA8888 pixels of `seq` straight out of `/dev/shm/phi-hostmem`
+    /// into `dst_tight` (e.g. a mapped OpenGL PBO), verifying tear-free ring coherence.
+    pub fn copy_video_into_slice(&self, seq: u64, dst_tight: &mut [u8]) -> Option<MvexVideoSlotHdr> {
+        unsafe {
+            fence(Ordering::Acquire);
+            let h = self.hdr();
+            let slot = (seq as usize) % MVEX_VIDEO_SLOTS;
+            let slot_ptr = self.base.add(MVEX_OFF_VIDEO_RING + slot * MVEX_VIDEO_SLOT_SIZE);
+            let sh = ptr::read_volatile(slot_ptr as *const MvexVideoSlotHdr);
+            if sh.seq != seq || sh.width == 0 || sh.height == 0 || sh.stride == 0 {
                 return None;
             }
             let row_bytes = (sh.width as usize) * 4;
             let tight_bytes = row_bytes * (sh.height as usize);
-            if dst_rgba.len() != tight_bytes {
-                dst_rgba.resize(tight_bytes, 0);
+            if dst_tight.len() != tight_bytes {
+                return None;
             }
             let pix_ptr = slot_ptr.add(MVEX_VIDEO_HDR_SIZE);
             if sh.stride as usize == row_bytes {
-                ptr::copy_nonoverlapping(pix_ptr, dst_rgba.as_mut_ptr(), tight_bytes);
+                ptr::copy_nonoverlapping(pix_ptr, dst_tight.as_mut_ptr(), tight_bytes);
             } else {
                 for y in 0..(sh.height as usize) {
                     let src_row = pix_ptr.add(y * (sh.stride as usize));
-                    let dst_row = dst_rgba.as_mut_ptr().add(y * row_bytes);
+                    let dst_row = dst_tight.as_mut_ptr().add(y * row_bytes);
                     ptr::copy_nonoverlapping(src_row, dst_row, row_bytes);
                 }
             }
+            fence(Ordering::Acquire);
+            let latest_after = ptr::read_volatile(&(*h).video_latest_seq);
+            if latest_after.wrapping_sub(seq) >= (MVEX_VIDEO_SLOTS as u64) {
+                return None; // slot wrapped during copy; caller retries on next frame
+            }
             Some(sh)
         }
+    }
+
+    /// Reads the latest ready-to-present RGBA8888 frame produced by KNC into `dst_rgba`.
+    /// Returns `Some(header)` only when a newer frame than `last_seq` is ready.
+    pub fn fetch_latest_video(
+        &self,
+        last_seq: u64,
+        dst_rgba: &mut Vec<u8>,
+    ) -> Option<MvexVideoSlotHdr> {
+        let sh = self.peek_latest_video_hdr(last_seq)?;
+        let tight_bytes = (sh.width as usize) * (sh.height as usize) * 4;
+        if dst_rgba.len() != tight_bytes {
+            dst_rgba.resize(tight_bytes, 0);
+        }
+        self.copy_video_into_slice(sh.seq, dst_rgba.as_mut_slice())
     }
 
     /// Reads raw 48 kHz stereo `i16` PCM bytes straight out of the KNC PCIe audio ring.

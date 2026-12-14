@@ -95,6 +95,7 @@ void     mvex_vp9_start(struct mvex_media_ctx *ctx);
 void     mvex_vp9_stop(void);
 void     mvex_vp9_set_playhead(struct mvex_media_ctx *ctx, uint32_t frame_idx);
 int      mvex_vp9_wait_frame(uint32_t frame_idx, uint64_t timeout_us);
+int      mvex_vp9_is_ready(uint32_t frame_idx);
 uint32_t mvex_vp9_contiguous_ready(uint32_t from_frame, uint32_t max_check);
 int      mvex_vp9_get_rgba(struct mvex_media_ctx *ctx, uint32_t frame_idx,
                            const struct mvex_video_fx_vec *fx, uint64_t *out_mvex_ops,

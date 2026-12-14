@@ -739,6 +739,12 @@ int mvex_vp9_wait_frame(uint32_t frame_idx, uint64_t timeout_us) {
     return -1;
 }
 
+int mvex_vp9_is_ready(uint32_t frame_idx) {
+    if (!g_vp9.ready || g_vp9.num_slots == 0) return 0;
+    uint32_t rslot = frame_idx % g_vp9.num_slots;
+    return __atomic_load_n(&g_vp9.slots[rslot].frame_tag, __ATOMIC_ACQUIRE) == (int64_t)frame_idx;
+}
+
 uint32_t mvex_vp9_contiguous_ready(uint32_t from_frame, uint32_t max_check) {
     if (!g_vp9.ready || g_vp9.num_slots == 0 || !g_vp9.media_ctx) return 0;
     uint32_t tot = g_vp9.media_ctx->num_vframes;
@@ -753,7 +759,7 @@ uint32_t mvex_vp9_contiguous_ready(uint32_t from_frame, uint32_t max_check) {
     return n;
 }
 
-/* Parallel 512-bit MVEX direct YUV420 -> RGBA8888 conversion worker */
+/* Parallel 512-bit MVEX 2D bilinear [3/4, 1/4] YUV420 -> RGBA8888 conversion worker */
 struct vp9_rgba_job {
     const uint8_t *y;
     const uint8_t *u;
@@ -761,21 +767,32 @@ struct vp9_rgba_job {
     uint32_t      *dst;
     uint32_t       y_stride;
     uint32_t       uv_stride;
+    uint32_t       chroma_h;
     uint32_t       dst_stride_px;
-    uint32_t       w16;
+    uint32_t       w32;
     const struct mvex_video_fx_vec *fx;
 };
 
 static void vp9_yuv420_rgba_worker(uint32_t tid, uint32_t y0, uint32_t y1, void *arg) {
     (void)tid;
     struct vp9_rgba_job *j = (struct vp9_rgba_job *)arg;
+    uint32_t ch = j->chroma_h;
     for (uint32_t row = y0; row < y1; row++) {
-        mvex_yuv420_row_to_rgba(
+        uint32_t r0 = row >> 1;
+        uint32_t r1;
+        if ((row & 1U) == 0U) {
+            r1 = (r0 > 0U) ? (r0 - 1U) : 0U;
+        } else {
+            r1 = (r0 + 1U < ch) ? (r0 + 1U) : (ch - 1U);
+        }
+        mvex_yuv420_row_to_rgba_bilinear(
             j->y + (size_t)row * j->y_stride,
-            j->u + (size_t)(row >> 1) * j->uv_stride,
-            j->v + (size_t)(row >> 1) * j->uv_stride,
+            j->u + (size_t)r0  * j->uv_stride,
+            j->u + (size_t)r1  * j->uv_stride,
+            j->v + (size_t)r0  * j->uv_stride,
+            j->v + (size_t)r1  * j->uv_stride,
             j->dst + (size_t)row * j->dst_stride_px,
-            j->w16, j->fx);
+            j->w32, j->fx);
     }
 }
 
@@ -813,14 +830,16 @@ int mvex_vp9_get_rgba(struct mvex_media_ctx *ctx, uint32_t frame_idx,
     rj.dst           = ctx->rgba_native;
     rj.y_stride      = g_vp9.pad_w;
     rj.uv_stride     = g_vp9.pad_w / 2U;
+    rj.chroma_h      = (ctx->src_h + 1U) >> 1;
     rj.dst_stride_px = ctx->pad_w;
-    rj.w16           = ctx->pad_w;
+    rj.w32           = (ctx->src_w + 31U) & ~31U;
+    if (rj.w32 > ctx->pad_w) rj.w32 = ctx->pad_w;
     rj.fx            = fx;
     knc_pool_parallel_for(ctx->src_h, 8U, vp9_yuv420_rgba_worker, &rj);
 
     if (out_mvex_ops) {
-        uint64_t vecs = (uint64_t)(ctx->pad_w >> 4) * ctx->src_h;
-        *out_mvex_ops += vecs * (fx->do_gamma ? 56ULL : 38ULL);
+        uint64_t vecs = (uint64_t)(rj.w32 >> 4) * ctx->src_h;
+        *out_mvex_ops += vecs * (fx->do_gamma ? 68ULL : 50ULL);
     }
     return 0;
 }

@@ -375,8 +375,11 @@ struct GlState {
     egui_ctx: egui::Context,
     egui_winit: egui_winit::State,
     painter: egui_glow::Painter,
-    video_gl_tex: Option<glow::Texture>,
-    video_tex_id: Option<egui::TextureId>,
+    srgb_textures: bool,
+    video_gl_tex: [Option<glow::Texture>; 2],
+    video_tex_id: [Option<egui::TextureId>; 2],
+    video_pbo: [Option<glow::Buffer>; 2],
+    active_tex: usize,
     video_tex_dims: (u32, u32),
 }
 
@@ -393,9 +396,25 @@ struct PlayerApp {
     rgba_buf: Vec<u8>,
     error_banner: String,
     initial_file: Option<String>,
+    last_redraw_at: Instant,
+    last_frame_present_at: Option<Instant>,
+    ui_fps_win_at: Instant,
+    ui_fps_win_frames: u32,
+    ui_present_fps: f64,
+    ui_last_upload_us: u64,
+    ui_max_dt_ms: f64,
+    ui_seq_skips: u64,
+    knc_shutdown_sent: bool,
 }
 
 impl PlayerApp {
+    fn shutdown_knc_card(&mut self) {
+        if !self.knc_shutdown_sent {
+            self.knc_shutdown_sent = true;
+            let _ = self.shm.send_cmd(MVEX_CMD_SHUTDOWN, 0, 0, Duration::from_secs(3));
+        }
+    }
+
     fn new(shm: Arc<ShmClient>, initial_file: Option<String>) -> Self {
         let audio = AudioPresenter::start(shm.clone());
         let media_list = scan_media_files();
@@ -403,6 +422,7 @@ impl PlayerApp {
             .clone()
             .or_else(|| media_list.first().map(|p| p.display().to_string()))
             .unwrap_or_default();
+        let now = Instant::now();
         Self {
             shm,
             audio,
@@ -416,12 +436,24 @@ impl PlayerApp {
             rgba_buf: Vec::new(),
             error_banner: String::new(),
             initial_file,
+            last_redraw_at: now,
+            last_frame_present_at: None,
+            ui_fps_win_at: now,
+            ui_fps_win_frames: 0,
+            ui_present_fps: 0.0,
+            ui_last_upload_us: 0,
+            ui_max_dt_ms: 0.0,
+            ui_seq_skips: 0,
+            knc_shutdown_sent: false,
         }
     }
 
     fn open_and_play(&mut self, path: &str) {
         self.error_banner.clear();
         self.last_video_seq = 0;
+        self.last_frame_present_at = None;
+        self.ui_max_dt_ms = 0.0;
+        self.ui_seq_skips = 0;
         match self.shm.load_file(path) {
             Ok(_) => {
                 let _ = self.shm.set_params(&self.params);
@@ -434,6 +466,7 @@ impl PlayerApp {
     }
 
     fn render_frame(&mut self) {
+        self.last_redraw_at = Instant::now();
         if self.params_dirty {
             self.params_dirty = false;
             if let Err(e) = self.shm.set_params(&self.params) {
@@ -442,66 +475,187 @@ impl PlayerApp {
         }
 
         let snap = self.shm.snapshot();
-        let new_frame = self
-            .shm
-            .fetch_latest_video(self.last_video_seq, &mut self.rgba_buf);
-        if let Some(sh) = new_frame {
-            self.last_video_seq = sh.seq;
-            self.last_video_hdr = Some(sh);
-        }
+        let pending_hdr = self.shm.peek_latest_video_hdr(self.last_video_seq);
 
         let Some(gs) = self.gl_state.as_mut() else {
             return;
         };
 
-        if let Some(sh) = new_frame {
+        if let Some(sh) = pending_hdr {
+            let t_up = Instant::now();
+            let tight_bytes = (sh.width as usize) * (sh.height as usize) * 4;
+            let internal_fmt = if gs.srgb_textures {
+                glow::SRGB8_ALPHA8 as i32
+            } else {
+                glow::RGBA8 as i32
+            };
+
+            let mut uploaded_hdr: Option<MvexVideoSlotHdr> = None;
             unsafe {
-                let need_alloc = gs.video_gl_tex.is_none() || gs.video_tex_dims != (sh.width, sh.height);
+                let need_alloc =
+                    gs.video_gl_tex[0].is_none() || gs.video_tex_dims != (sh.width, sh.height);
                 if need_alloc {
-                    if let Some(old_id) = gs.video_tex_id.take() {
-                        gs.painter.free_texture(old_id);
+                    for slot in 0..2 {
+                        if let Some(old_id) = gs.video_tex_id[slot].take() {
+                            gs.painter.free_texture(old_id);
+                        }
+                        if let Some(old_tex) = gs.video_gl_tex[slot].take() {
+                            gs.gl.delete_texture(old_tex);
+                        }
+                        if let Some(old_pbo) = gs.video_pbo[slot].take() {
+                            gs.gl.delete_buffer(old_pbo);
+                        }
+
+                        let tex = gs.gl.create_texture().expect("create GL video texture");
+                        gs.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                        gs.gl.tex_parameter_i32(
+                            glow::TEXTURE_2D,
+                            glow::TEXTURE_MIN_FILTER,
+                            glow::LINEAR_MIPMAP_LINEAR as i32,
+                        );
+                        gs.gl.tex_parameter_i32(
+                            glow::TEXTURE_2D,
+                            glow::TEXTURE_MAG_FILTER,
+                            glow::LINEAR as i32,
+                        );
+                        gs.gl.tex_parameter_i32(
+                            glow::TEXTURE_2D,
+                            glow::TEXTURE_WRAP_S,
+                            glow::CLAMP_TO_EDGE as i32,
+                        );
+                        gs.gl.tex_parameter_i32(
+                            glow::TEXTURE_2D,
+                            glow::TEXTURE_WRAP_T,
+                            glow::CLAMP_TO_EDGE as i32,
+                        );
+                        gs.gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+                        gs.gl.tex_image_2d(
+                            glow::TEXTURE_2D,
+                            0,
+                            internal_fmt,
+                            sh.width as i32,
+                            sh.height as i32,
+                            0,
+                            glow::RGBA,
+                            glow::UNSIGNED_BYTE,
+                            glow::PixelUnpackData::Slice(None),
+                        );
+                        let id = gs.painter.register_native_texture(tex);
+                        gs.video_gl_tex[slot] = Some(tex);
+                        gs.video_tex_id[slot] = Some(id);
+
+                        if let Ok(pbo) = gs.gl.create_buffer() {
+                            gs.gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, Some(pbo));
+                            gs.gl.buffer_data_size(
+                                glow::PIXEL_UNPACK_BUFFER,
+                                tight_bytes as i32,
+                                glow::STREAM_DRAW,
+                            );
+                            gs.gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
+                            gs.video_pbo[slot] = Some(pbo);
+                        }
                     }
-                    if let Some(old_tex) = gs.video_gl_tex.take() {
-                        gs.gl.delete_texture(old_tex);
-                    }
-                    let tex = gs.gl.create_texture().expect("create GL video texture");
-                    gs.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-                    gs.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
-                    gs.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
-                    gs.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-                    gs.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-                    gs.gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
-                    gs.gl.tex_image_2d(
-                        glow::TEXTURE_2D,
-                        0,
-                        glow::RGBA8 as i32,
-                        sh.width as i32,
-                        sh.height as i32,
-                        0,
-                        glow::RGBA,
-                        glow::UNSIGNED_BYTE,
-                        glow::PixelUnpackData::Slice(Some(&self.rgba_buf)),
-                    );
-                    let id = gs.painter.register_native_texture(tex);
-                    gs.video_gl_tex = Some(tex);
-                    gs.video_tex_id = Some(id);
+                    gs.gl.bind_texture(glow::TEXTURE_2D, None);
                     gs.video_tex_dims = (sh.width, sh.height);
-                } else if let Some(tex) = gs.video_gl_tex {
-                    gs.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-                    gs.gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
-                    gs.gl.tex_sub_image_2d(
-                        glow::TEXTURE_2D,
-                        0,
-                        0,
-                        0,
-                        sh.width as i32,
-                        sh.height as i32,
-                        glow::RGBA,
-                        glow::UNSIGNED_BYTE,
-                        glow::PixelUnpackData::Slice(Some(&self.rgba_buf)),
-                    );
+                    gs.active_tex = 1; // first upload lands in slot 0
                 }
-                gs.gl.bind_texture(glow::TEXTURE_2D, None);
+
+                // Upload into inactive ping-pong texture via zero-copy mapped PBO DMA
+                let write_idx = gs.active_tex ^ 1;
+                if let Some(tex) = gs.video_gl_tex[write_idx] {
+                    let mut pbo_done = false;
+                    if let Some(pbo) = gs.video_pbo[write_idx] {
+                        gs.gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, Some(pbo));
+                        gs.gl.buffer_data_size(
+                            glow::PIXEL_UNPACK_BUFFER,
+                            tight_bytes as i32,
+                            glow::STREAM_DRAW,
+                        );
+                        let mapped_ptr = gs.gl.map_buffer_range(
+                            glow::PIXEL_UNPACK_BUFFER,
+                            0,
+                            tight_bytes as i32,
+                            glow::MAP_WRITE_BIT | glow::MAP_INVALIDATE_BUFFER_BIT,
+                        );
+                        if !mapped_ptr.is_null() {
+                            let dst_slice = std::slice::from_raw_parts_mut(mapped_ptr, tight_bytes);
+                            let copied = self.shm.copy_video_into_slice(sh.seq, dst_slice);
+                            gs.gl.unmap_buffer(glow::PIXEL_UNPACK_BUFFER);
+                            if let Some(verified_sh) = copied {
+                                gs.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                                gs.gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+                                gs.gl.tex_sub_image_2d(
+                                    glow::TEXTURE_2D,
+                                    0,
+                                    0,
+                                    0,
+                                    verified_sh.width as i32,
+                                    verified_sh.height as i32,
+                                    glow::RGBA,
+                                    glow::UNSIGNED_BYTE,
+                                    glow::PixelUnpackData::BufferOffset(0),
+                                );
+                                gs.gl.generate_mipmap(glow::TEXTURE_2D);
+                                gs.gl.bind_texture(glow::TEXTURE_2D, None);
+                                gs.active_tex = write_idx;
+                                uploaded_hdr = Some(verified_sh);
+                                pbo_done = true;
+                            }
+                        }
+                        gs.gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
+                    }
+
+                    if !pbo_done {
+                        if let Some(verified_sh) =
+                            self.shm.fetch_latest_video(self.last_video_seq, &mut self.rgba_buf)
+                        {
+                            if (verified_sh.width, verified_sh.height) == gs.video_tex_dims {
+                                gs.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                                gs.gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+                                gs.gl.tex_sub_image_2d(
+                                    glow::TEXTURE_2D,
+                                    0,
+                                    0,
+                                    0,
+                                    verified_sh.width as i32,
+                                    verified_sh.height as i32,
+                                    glow::RGBA,
+                                    glow::UNSIGNED_BYTE,
+                                    glow::PixelUnpackData::Slice(Some(&self.rgba_buf)),
+                                );
+                                gs.gl.generate_mipmap(glow::TEXTURE_2D);
+                                gs.gl.bind_texture(glow::TEXTURE_2D, None);
+                                gs.active_tex = write_idx;
+                                uploaded_hdr = Some(verified_sh);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(uh) = uploaded_hdr {
+                if self.last_video_seq > 0 && uh.seq > self.last_video_seq + 1 {
+                    self.ui_seq_skips += uh.seq - self.last_video_seq - 1;
+                }
+                self.last_video_seq = uh.seq;
+                self.last_video_hdr = Some(uh);
+                self.ui_last_upload_us = t_up.elapsed().as_micros() as u64;
+                let now = Instant::now();
+                if let Some(prev) = self.last_frame_present_at {
+                    let dt_ms = now.duration_since(prev).as_secs_f64() * 1000.0;
+                    if dt_ms < 250.0 && dt_ms > self.ui_max_dt_ms {
+                        self.ui_max_dt_ms = dt_ms;
+                    }
+                }
+                self.last_frame_present_at = Some(now);
+                self.ui_fps_win_frames += 1;
+                let win_s = now.duration_since(self.ui_fps_win_at).as_secs_f64();
+                if win_s >= 0.5 {
+                    self.ui_present_fps = self.ui_fps_win_frames as f64 / win_s;
+                    self.ui_fps_win_at = now;
+                    self.ui_fps_win_frames = 0;
+                    self.ui_max_dt_ms = 0.0;
+                }
             }
         }
 
@@ -562,13 +716,20 @@ impl PlayerApp {
                             state_name(snap.play_state)
                         ));
                         ui.label(format!(
-                            "Video : {}x{} -> {}x{} | Avg FPS: {:.2} | Frame us: {}",
+                            "Video : {}x{} -> {}x{} | KNC FPS: {:.2} | Frame us: {}",
                             snap.src_w,
                             snap.src_h,
                             snap.out_w,
                             snap.out_h,
                             snap.avg_fps_x100 as f64 / 100.0,
                             snap.last_video_us
+                        ));
+                        ui.label(format!(
+                            "UI Out: {:.2} FPS | PBO us: {} | Skips: {} | Color: {}",
+                            self.ui_present_fps,
+                            self.ui_last_upload_us,
+                            self.ui_seq_skips,
+                            if gs.srgb_textures { "SRGB8_ALPHA8 + Mipmap" } else { "RGBA8" }
                         ));
                         ui.label(format!(
                             "Audio : {} Hz {} ch {} bit | DSP us: {} | VU Peak: {}%",
@@ -769,7 +930,7 @@ impl PlayerApp {
                         );
                     });
                 }
-                if let Some(tex_id) = gs.video_tex_id {
+                if let Some(tex_id) = gs.video_tex_id[gs.active_tex] {
                     let avail = ui.available_size();
                     let tsz = egui::vec2(gs.video_tex_dims.0 as f32, gs.video_tex_dims.1 as f32);
                     let scale = (avail.x / tsz.x.max(1.0)).min(avail.y / tsz.y.max(1.0));
@@ -804,7 +965,6 @@ impl PlayerApp {
             &full_output.textures_delta,
         );
         let _ = gs.gl_surface.swap_buffers(&gs.gl_context);
-        gs.window.request_redraw();
 
         if params_changed {
             self.params_dirty = true;
@@ -831,8 +991,9 @@ impl ApplicationHandler for PlayerApp {
         let display_builder = DisplayBuilder::new().with_window_attributes(Some(attrs));
         let (window, gl_config) = display_builder
             .build(event_loop, template, |configs| {
+                // Pick 0x MSAA for flat 2D video presentation (avoids 16x MSAA resolve stalls at 144 Hz)
                 configs
-                    .reduce(|a, b| if b.num_samples() > a.num_samples() { b } else { a })
+                    .reduce(|a, b| if b.num_samples() < a.num_samples() { b } else { a })
                     .unwrap()
             })
             .expect("create GL window");
@@ -867,7 +1028,11 @@ impl ApplicationHandler for PlayerApp {
             None,
             None,
         );
-        let painter = egui_glow::Painter::new(gl.clone(), "", None, false)
+        let srgb_textures = gl
+            .supported_extensions()
+            .iter()
+            .any(|ext| ext.contains("sRGB"));
+        let painter = egui_glow::Painter::new(gl.clone(), "", None, true)
             .expect("create egui_glow painter");
 
         self.gl_state = Some(GlState {
@@ -878,8 +1043,11 @@ impl ApplicationHandler for PlayerApp {
             egui_ctx,
             egui_winit,
             painter,
-            video_gl_tex: None,
-            video_tex_id: None,
+            srgb_textures,
+            video_gl_tex: [None, None],
+            video_tex_id: [None, None],
+            video_pbo: [None, None],
+            active_tex: 0,
             video_tex_dims: (0, 0),
         });
 
@@ -900,14 +1068,20 @@ impl ApplicationHandler for PlayerApp {
         match event {
             WindowEvent::CloseRequested => {
                 if let Some(mut gs) = self.gl_state.take() {
-                    if let Some(id) = gs.video_tex_id.take() {
-                        gs.painter.free_texture(id);
-                    }
-                    if let Some(tex) = gs.video_gl_tex.take() {
-                        unsafe { gs.gl.delete_texture(tex); }
+                    for slot in 0..2 {
+                        if let Some(id) = gs.video_tex_id[slot].take() {
+                            gs.painter.free_texture(id);
+                        }
+                        if let Some(tex) = gs.video_gl_tex[slot].take() {
+                            unsafe { gs.gl.delete_texture(tex); }
+                        }
+                        if let Some(pbo) = gs.video_pbo[slot].take() {
+                            unsafe { gs.gl.delete_buffer(pbo); }
+                        }
                     }
                     gs.painter.destroy();
                 }
+                self.shutdown_knc_card();
                 event_loop.exit();
             }
             WindowEvent::Resized(sz) => {
@@ -926,6 +1100,32 @@ impl ApplicationHandler for PlayerApp {
             }
             _ => {}
         }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(gs) = self.gl_state.as_ref() else {
+            return;
+        };
+        let latest = self.shm.latest_video_seq();
+        let st = self.shm.play_state();
+        let active_play = st == MVEX_STATE_PLAYING || st == MVEX_STATE_BUFFERING;
+        if (latest != 0 && latest != self.last_video_seq)
+            || self.last_redraw_at.elapsed() >= Duration::from_millis(if active_play { 33 } else { 100 })
+        {
+            gs.window.request_redraw();
+        }
+        let poll_wait = if active_play {
+            Duration::from_millis(1)
+        } else {
+            Duration::from_millis(16)
+        };
+        event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + poll_wait));
+    }
+}
+
+impl Drop for PlayerApp {
+    fn drop(&mut self) {
+        self.shutdown_knc_card();
     }
 }
 
@@ -948,7 +1148,7 @@ fn main() {
     let initial_file = args.first().cloned();
     let shm = Arc::new(ShmClient::open().expect("open /dev/shm/phi-hostmem"));
     let event_loop = EventLoop::new().expect("event loop");
-    event_loop.set_control_flow(ControlFlow::Poll);
+    event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(1)));
     let mut app = PlayerApp::new(shm, initial_file);
     event_loop.run_app(&mut app).expect("run app");
 }

@@ -17,6 +17,7 @@
 #define KNC_MAP_PRIVATE 0x02
 #define KNC_MAP_ANON    0x20
 #define KNC_MAP_NORESERVE 0x4000
+#define KNC_MADV_DONTNEED 4
 
 #define KNC_CLOCK_MONOTONIC 1
 
@@ -53,6 +54,7 @@ int64_t knc_sys_read(int fd, void *buf, size_t len);
 int64_t knc_sys_write(int fd, const void *buf, size_t len);
 void   *knc_sys_mmap(void *addr, size_t len, int prot, int flags, int fd, int64_t off);
 int64_t knc_sys_munmap(void *addr, size_t len);
+int64_t knc_sys_madvise(void *addr, size_t len, int advice);
 int64_t knc_sys_clock_gettime(int clk_id, struct knc_timespec *ts);
 int64_t knc_sys_nanosleep(const struct knc_timespec *req, struct knc_timespec *rem);
 int64_t knc_sys_futex(volatile uint32_t *uaddr, int op, uint32_t val,

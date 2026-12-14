@@ -193,6 +193,7 @@ pub fn state_name(st: u32) -> &'static str {
         MVEX_STATE_PAUSED => "PAUSED",
         MVEX_STATE_EOF => "EOF",
         MVEX_STATE_ERROR => "ERROR",
+        MVEX_STATE_BUFFERING => "BUFFERING",
         _ => "UNKNOWN",
     }
 }

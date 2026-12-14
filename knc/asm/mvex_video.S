@@ -18,6 +18,7 @@
 .Lv_inv255:    .float 0.00392156862745098
 .Lv_128:       .float 128.0
 .Lv_0_5:       .float 0.5
+.Lv_0_25:      .float 0.25
 .Lv_zero:      .float 0.0
 .Lv_eps:       .float 0.0001
 .Lv_one:       .float 1.0
@@ -37,10 +38,22 @@
     .float 0.0, 1.0, 1.402, -0.344136, -0.714136, 1.772
     .float 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
 
-/* Limited-range Y4M BT.709 constants */
+/* Limited-range BT.709 constants (mode 1) */
 .balign 64
 .Lv_bt709_lim:
     .float -16.0, 1.16438356, 1.79274107, -0.21324861, -0.53290933, 2.11240179
+    .float 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+
+/* Full-range BT.709 constants (mode 2) */
+.balign 64
+.Lv_bt709_full:
+    .float 0.0, 1.0, 1.5748, -0.18732427, -0.46812427, 1.8556
+    .float 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+
+/* Limited-range BT.601 constants (mode 3) */
+.balign 64
+.Lv_bt601_lim:
+    .float -16.0, 1.16438356, 1.59602679, -0.39176229, -0.81296765, 2.01723214
     .float 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
 
 .balign 64
@@ -77,6 +90,12 @@
 .balign 64
 .Lv_dup8_hi:
     .long 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15
+.balign 64
+.Lv_all0:
+    .long 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+.balign 64
+.Lv_all15:
+    .long 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15
 
 .text
 
@@ -89,13 +108,23 @@
 .globl mvex_prepare_video_fx
 .type mvex_prepare_video_fx, @function
 mvex_prepare_video_fx:
-    /* Copy base color matrix (6 floats) in ZMM */
-    testl %esi, %esi
-    jz .Lfx_full
+    /* Copy base color matrix (6 floats) in ZMM: 0=BT601_full, 1=BT709_lim, 2=BT709_full, 3=BT601_lim */
+    cmpl $1, %esi
+    je .Lfx_bt709_lim
+    cmpl $2, %esi
+    je .Lfx_bt709_full
+    cmpl $3, %esi
+    je .Lfx_bt601_lim
+    vmovaps .Lv_bt601_full(%rip), %zmm0
+    jmp .Lfx_store_base
+.Lfx_bt709_lim:
     vmovaps .Lv_bt709_lim(%rip), %zmm0
     jmp .Lfx_store_base
-.Lfx_full:
-    vmovaps .Lv_bt601_full(%rip), %zmm0
+.Lfx_bt709_full:
+    vmovaps .Lv_bt709_full(%rip), %zmm0
+    jmp .Lfx_store_base
+.Lfx_bt601_lim:
+    vmovaps .Lv_bt601_lim(%rip), %zmm0
 .Lfx_store_base:
     vmovaps %zmm0, 0(%rdx)
 
@@ -469,6 +498,298 @@ mvex_yuv420_row_to_rgba:
     decl %r8d
     jnz .Ly420_loop
 .Ly420_done:
+    ret
+
+/*
+ * void mvex_yuv420_row_to_rgba_bilinear(
+ *     const uint8_t *y_row,  [rdi]
+ *     const uint8_t *u_pri,  [rsi]
+ *     const uint8_t *u_sec,  [rdx]
+ *     const uint8_t *v_pri,  [rcx]
+ *     const uint8_t *v_sec,  [r8]
+ *     uint32_t *dst_rgba,    [r9]
+ *     uint32_t width,        [8(%rsp)]  (multiple of 32)
+ *     const struct mvex_video_fx_vec *fx [16(%rsp)]
+ * )
+ *
+ * Pure 512-bit KNC MVEX 2D centered [3/4, 1/4] x [3/4, 1/4] bilinear chroma upsampler
+ * + BT.709/BT.601 color matrix + FX + hardware vlog2ps/vexp223ps gamma.
+ *   - Sliding 6-ZMM chroma window (U_prev/cur/next, V_prev/cur/next): ZERO unaligned loads!
+ *   - Exact power-of-two linear form: cur + 0.25 * (neighbor - cur)
+ *   - valignd $15 / valignd $1 neighbor shifts + %k3 (0xAAAA) masked vpermd interleave
+ *   - ZERO stack spills inside hot loop, ZERO x87!
+ */
+.globl mvex_yuv420_row_to_rgba_bilinear
+.type mvex_yuv420_row_to_rgba_bilinear, @function
+mvex_yuv420_row_to_rgba_bilinear:
+    movl 8(%rsp), %r11d                  /* width */
+    movq 16(%rsp), %r10                  /* fx */
+    shrl $5, %r11d                       /* iters = width / 32 */
+    testl %r11d, %r11d
+    jz .Ly420b_done
+
+    /* Persistent constants in ZMM16..ZMM31 */
+    vbroadcastss 0(%r10), %zmm16         /* y_bias */
+    vbroadcastss 4(%r10), %zmm17         /* y_scale */
+    vbroadcastss 8(%r10), %zmm18         /* cr_r */
+    vbroadcastss 12(%r10), %zmm19        /* cb_g */
+    vbroadcastss 16(%r10), %zmm20        /* cr_g */
+    vbroadcastss 20(%r10), %zmm21        /* cb_b */
+    vbroadcastss 24(%r10), %zmm22        /* brightness */
+    vbroadcastss 28(%r10), %zmm23        /* contrast */
+    vbroadcastss 32(%r10), %zmm24        /* saturation */
+    vbroadcastss .Lv_0_25(%rip), %zmm25  /* 0.25 exact power-of-two blend weight */
+    vbroadcastss .Lv_128(%rip), %zmm26
+    vbroadcastss .Lv_zero(%rip), %zmm27
+    vbroadcastss .Lv_255(%rip), %zmm28
+    vmovdqa32    .Lv_alpha_mask(%rip), %zmm29
+    vmovdqa32    .Lv_dup8_lo(%rip), %zmm30
+    vmovdqa32    .Lv_dup8_hi(%rip), %zmm31
+
+    movl $0xaaaa, %eax
+    kmov %eax, %k3                       /* odd-lane merge mask 0xAAAA */
+    movl 40(%r10), %eax                  /* do_gamma flag in %eax */
+
+    /* Prolog: load chunk 0 U_cur (zmm11) & V_cur (zmm14), vertical blend + center + sat */
+    vmovaps 0(%rsi){uint8}, %zmm11       /* u_pri[0..15] */
+    vmovaps 0(%rdx){uint8}, %zmm0        /* u_sec[0..15] */
+    vsubps %zmm11, %zmm0, %zmm0
+    vfmadd231ps %zmm25, %zmm0, %zmm11    /* u_pri + 0.25*(u_sec - u_pri) */
+    vsubps %zmm26, %zmm11, %zmm11
+    vmulps %zmm24, %zmm11, %zmm11
+
+    vmovaps 0(%rcx){uint8}, %zmm14       /* v_pri[0..15] */
+    vmovaps 0(%r8){uint8}, %zmm1         /* v_sec[0..15] */
+    vsubps %zmm14, %zmm1, %zmm1
+    vfmadd231ps %zmm25, %zmm1, %zmm14
+    vsubps %zmm26, %zmm14, %zmm14
+    vmulps %zmm24, %zmm14, %zmm14
+
+    addq $16, %rsi
+    addq $16, %rdx
+    addq $16, %rcx
+    addq $16, %r8
+
+    /* Clamp left border: U_prev = broadcast(U_cur[0]), V_prev = broadcast(V_cur[0]) */
+    vmovdqa32 .Lv_all0(%rip), %zmm0
+    vpermd %zmm11, %zmm0, %zmm10
+    vpermd %zmm14, %zmm0, %zmm13
+
+.Ly420b_loop:
+    cmpl $1, %r11d
+    je .Ly420b_last_uv
+
+    /* Load & vertically filter next 16 chroma samples into U_next (zmm12), V_next (zmm15) */
+    vmovaps 0(%rsi){uint8}, %zmm12
+    vmovaps 0(%rdx){uint8}, %zmm0
+    vsubps %zmm12, %zmm0, %zmm0
+    vfmadd231ps %zmm25, %zmm0, %zmm12
+    vsubps %zmm26, %zmm12, %zmm12
+    vmulps %zmm24, %zmm12, %zmm12
+
+    vmovaps 0(%rcx){uint8}, %zmm15
+    vmovaps 0(%r8){uint8}, %zmm1
+    vsubps %zmm15, %zmm1, %zmm1
+    vfmadd231ps %zmm25, %zmm1, %zmm15
+    vsubps %zmm26, %zmm15, %zmm15
+    vmulps %zmm24, %zmm15, %zmm15
+
+    addq $16, %rsi
+    addq $16, %rdx
+    addq $16, %rcx
+    addq $16, %r8
+    jmp .Ly420b_hfilter
+
+.Ly420b_last_uv:
+    /* Clamp right border: U_next = broadcast(U_cur[15]), V_next = broadcast(V_cur[15]) */
+    vmovdqa32 .Lv_all15(%rip), %zmm0
+    vpermd %zmm11, %zmm0, %zmm12
+    vpermd %zmm14, %zmm0, %zmm15
+
+.Ly420b_hfilter:
+    /* Horizontal [3/4, 1/4] filter for U: U_even (zmm6), U_odd (zmm7) */
+    valignd $15, %zmm10, %zmm11, %zmm0   /* U_left  = [U[-1], U[0]..U[14]] */
+    valignd $1,  %zmm11, %zmm12, %zmm1   /* U_right = [U[1]..U[15], U[16]] */
+    vsubps %zmm11, %zmm0, %zmm0
+    vmovaps %zmm11, %zmm6
+    vfmadd231ps %zmm25, %zmm0, %zmm6     /* U_even = U_cur + 0.25*(U_left - U_cur) */
+    vsubps %zmm11, %zmm1, %zmm1
+    vmovaps %zmm11, %zmm7
+    vfmadd231ps %zmm25, %zmm1, %zmm7     /* U_odd  = U_cur + 0.25*(U_right - U_cur) */
+
+    /* Horizontal [3/4, 1/4] filter for V: V_even (zmm8), V_odd (zmm9) */
+    valignd $15, %zmm13, %zmm14, %zmm0   /* V_left */
+    valignd $1,  %zmm14, %zmm15, %zmm1   /* V_right */
+    vsubps %zmm14, %zmm0, %zmm0
+    vmovaps %zmm14, %zmm8
+    vfmadd231ps %zmm25, %zmm0, %zmm8     /* V_even */
+    vsubps %zmm14, %zmm1, %zmm1
+    vmovaps %zmm14, %zmm9
+    vfmadd231ps %zmm25, %zmm1, %zmm9     /* V_odd */
+
+    /* ==== FIRST 16 PIXELS (interleaved [E0,O0..E7,O7] via %k3 masked vpermd) ==== */
+    vmovaps 0(%rdi){uint8}, %zmm0        /* Y[0..15] */
+    vpermd %zmm6, %zmm30, %zmm1
+    vpermd %zmm7, %zmm30, %zmm1 {%k3}    /* U[0..15] */
+    vpermd %zmm8, %zmm30, %zmm2
+    vpermd %zmm9, %zmm30, %zmm2 {%k3}    /* V[0..15] */
+
+    vaddps %zmm16, %zmm0, %zmm0
+    vmulps %zmm17, %zmm0, %zmm0
+    vsubps %zmm26, %zmm0, %zmm3
+    vmovaps %zmm26, %zmm0
+    vfmadd231ps %zmm23, %zmm3, %zmm0
+    vaddps %zmm22, %zmm0, %zmm0
+
+    vmovaps %zmm0, %zmm3                 /* R */
+    vfmadd231ps %zmm18, %zmm2, %zmm3
+    vmovaps %zmm0, %zmm4                 /* G */
+    vfmadd231ps %zmm19, %zmm1, %zmm4
+    vfmadd231ps %zmm20, %zmm2, %zmm4
+    vmovaps %zmm0, %zmm5                 /* B */
+    vfmadd231ps %zmm21, %zmm1, %zmm5
+
+    vgmaxps %zmm27, %zmm3, %zmm3
+    vgminps %zmm28, %zmm3, %zmm3
+    vgmaxps %zmm27, %zmm4, %zmm4
+    vgminps %zmm28, %zmm4, %zmm4
+    vgmaxps %zmm27, %zmm5, %zmm5
+    vgminps %zmm28, %zmm5, %zmm5
+
+    testl %eax, %eax
+    jz .Ly420b_pack0
+    vbroadcastss 36(%r10), %zmm0         /* gamma */
+    vbroadcastss .Lv_inv255(%rip), %zmm1
+    vbroadcastss .Lv_eps(%rip), %zmm2
+    vmulps %zmm1, %zmm3, %zmm3
+    vgmaxps %zmm2, %zmm3, %zmm3
+    vlog2ps %zmm3, %zmm3
+    vmulps %zmm0, %zmm3, %zmm3
+    vmulps %zmm1, %zmm4, %zmm4
+    vgmaxps %zmm2, %zmm4, %zmm4
+    vlog2ps %zmm4, %zmm4
+    vmulps %zmm0, %zmm4, %zmm4
+    vmulps %zmm1, %zmm5, %zmm5
+    vgmaxps %zmm2, %zmm5, %zmm5
+    vlog2ps %zmm5, %zmm5
+    vmulps %zmm0, %zmm5, %zmm5
+    vbroadcastss .Lv_2p24(%rip), %zmm1
+    vmulps %zmm1, %zmm3, %zmm3
+    vcvtfxpntps2dq $0, %zmm3, %zmm3
+    vexp223ps %zmm3, %zmm3
+    vmulps %zmm28, %zmm3, %zmm3
+    vmulps %zmm1, %zmm4, %zmm4
+    vcvtfxpntps2dq $0, %zmm4, %zmm4
+    vexp223ps %zmm4, %zmm4
+    vmulps %zmm28, %zmm4, %zmm4
+    vmulps %zmm1, %zmm5, %zmm5
+    vcvtfxpntps2dq $0, %zmm5, %zmm5
+    vexp223ps %zmm5, %zmm5
+    vmulps %zmm28, %zmm5, %zmm5
+    vgmaxps %zmm27, %zmm3, %zmm3
+    vgminps %zmm28, %zmm3, %zmm3
+    vgmaxps %zmm27, %zmm4, %zmm4
+    vgminps %zmm28, %zmm4, %zmm4
+    vgmaxps %zmm27, %zmm5, %zmm5
+    vgminps %zmm28, %zmm5, %zmm5
+.Ly420b_pack0:
+    vcvtfxpntps2dq $0, %zmm3, %zmm3
+    vcvtfxpntps2dq $0, %zmm4, %zmm4
+    vcvtfxpntps2dq $0, %zmm5, %zmm5
+    vpslld $8, %zmm4, %zmm4
+    vpslld $16, %zmm5, %zmm5
+    vpord %zmm4, %zmm3, %zmm3
+    vpord %zmm5, %zmm3, %zmm3
+    vpord %zmm29, %zmm3, %zmm3
+    vmovdqa32 %zmm3, 0(%r9)
+
+    /* ==== SECOND 16 PIXELS (interleaved [E8,O8..E15,O15]) ==== */
+    vmovaps 16(%rdi){uint8}, %zmm0       /* Y[16..31] */
+    vpermd %zmm6, %zmm31, %zmm1
+    vpermd %zmm7, %zmm31, %zmm1 {%k3}    /* U[16..31] */
+    vpermd %zmm8, %zmm31, %zmm2
+    vpermd %zmm9, %zmm31, %zmm2 {%k3}    /* V[16..31] */
+
+    vaddps %zmm16, %zmm0, %zmm0
+    vmulps %zmm17, %zmm0, %zmm0
+    vsubps %zmm26, %zmm0, %zmm3
+    vmovaps %zmm26, %zmm0
+    vfmadd231ps %zmm23, %zmm3, %zmm0
+    vaddps %zmm22, %zmm0, %zmm0
+
+    vmovaps %zmm0, %zmm3                 /* R */
+    vfmadd231ps %zmm18, %zmm2, %zmm3
+    vmovaps %zmm0, %zmm4                 /* G */
+    vfmadd231ps %zmm19, %zmm1, %zmm4
+    vfmadd231ps %zmm20, %zmm2, %zmm4
+    vmovaps %zmm0, %zmm5                 /* B */
+    vfmadd231ps %zmm21, %zmm1, %zmm5
+
+    vgmaxps %zmm27, %zmm3, %zmm3
+    vgminps %zmm28, %zmm3, %zmm3
+    vgmaxps %zmm27, %zmm4, %zmm4
+    vgminps %zmm28, %zmm4, %zmm4
+    vgmaxps %zmm27, %zmm5, %zmm5
+    vgminps %zmm28, %zmm5, %zmm5
+
+    testl %eax, %eax
+    jz .Ly420b_pack1
+    vbroadcastss 36(%r10), %zmm0
+    vbroadcastss .Lv_inv255(%rip), %zmm1
+    vbroadcastss .Lv_eps(%rip), %zmm2
+    vmulps %zmm1, %zmm3, %zmm3
+    vgmaxps %zmm2, %zmm3, %zmm3
+    vlog2ps %zmm3, %zmm3
+    vmulps %zmm0, %zmm3, %zmm3
+    vmulps %zmm1, %zmm4, %zmm4
+    vgmaxps %zmm2, %zmm4, %zmm4
+    vlog2ps %zmm4, %zmm4
+    vmulps %zmm0, %zmm4, %zmm4
+    vmulps %zmm1, %zmm5, %zmm5
+    vgmaxps %zmm2, %zmm5, %zmm5
+    vlog2ps %zmm5, %zmm5
+    vmulps %zmm0, %zmm5, %zmm5
+    vbroadcastss .Lv_2p24(%rip), %zmm1
+    vmulps %zmm1, %zmm3, %zmm3
+    vcvtfxpntps2dq $0, %zmm3, %zmm3
+    vexp223ps %zmm3, %zmm3
+    vmulps %zmm28, %zmm3, %zmm3
+    vmulps %zmm1, %zmm4, %zmm4
+    vcvtfxpntps2dq $0, %zmm4, %zmm4
+    vexp223ps %zmm4, %zmm4
+    vmulps %zmm28, %zmm4, %zmm4
+    vmulps %zmm1, %zmm5, %zmm5
+    vcvtfxpntps2dq $0, %zmm5, %zmm5
+    vexp223ps %zmm5, %zmm5
+    vmulps %zmm28, %zmm5, %zmm5
+    vgmaxps %zmm27, %zmm3, %zmm3
+    vgminps %zmm28, %zmm3, %zmm3
+    vgmaxps %zmm27, %zmm4, %zmm4
+    vgminps %zmm28, %zmm4, %zmm4
+    vgmaxps %zmm27, %zmm5, %zmm5
+    vgminps %zmm28, %zmm5, %zmm5
+.Ly420b_pack1:
+    vcvtfxpntps2dq $0, %zmm3, %zmm3
+    vcvtfxpntps2dq $0, %zmm4, %zmm4
+    vcvtfxpntps2dq $0, %zmm5, %zmm5
+    vpslld $8, %zmm4, %zmm4
+    vpslld $16, %zmm5, %zmm5
+    vpord %zmm4, %zmm3, %zmm3
+    vpord %zmm5, %zmm3, %zmm3
+    vpord %zmm29, %zmm3, %zmm3
+    vmovdqa32 %zmm3, 64(%r9)
+
+    /* Slide ZMM chroma window forward */
+    vmovaps %zmm11, %zmm10
+    vmovaps %zmm12, %zmm11
+    vmovaps %zmm14, %zmm13
+    vmovaps %zmm15, %zmm14
+
+    addq $32, %rdi
+    addq $128, %r9
+    decl %r11d
+    jnz .Ly420b_loop
+.Ly420b_done:
     ret
 
 /*

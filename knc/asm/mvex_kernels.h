@@ -69,6 +69,13 @@ void mvex_yuv420_row_to_rgba(const uint8_t *y_row, const uint8_t *u_row, const u
                              uint32_t *dst_rgba, uint32_t width,
                              const struct mvex_video_fx_vec *fx);
 
+/* 512-bit MVEX 2D Bilinear [3/4, 1/4] x [3/4, 1/4] YUV420 -> RGBA8888 (zero-spill sliding ZMM window!) */
+void mvex_yuv420_row_to_rgba_bilinear(const uint8_t *y_row,
+                                      const uint8_t *u_pri, const uint8_t *u_sec,
+                                      const uint8_t *v_pri, const uint8_t *v_sec,
+                                      uint32_t *dst_rgba, uint32_t width,
+                                      const struct mvex_video_fx_vec *fx);
+
 /* 512-bit MVEX vgatherdps bilinear scaler for one output row */
 void mvex_bilinear_scale_row(const uint32_t *src_rgba, uint32_t src_w, uint32_t src_h,
                              uint32_t *dst_rgba, uint32_t dst_w,

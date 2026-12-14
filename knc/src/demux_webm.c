@@ -12,6 +12,7 @@
  */
 #include "decoders.h"
 #include "knc_rt.h"
+#include "vp9.h"
 
 static uint64_t ebml_read_vint(const uint8_t *b, uint64_t end, uint64_t *pos, int strip_marker) {
     if (*pos >= end) return 0;
@@ -254,7 +255,25 @@ int mvex_webm_parse(struct mvex_media_ctx *ctx) {
     ctx->fmt           = MVEX_FMT_WEBM;
     ctx->has_video     = (ctx->num_vframes > 0) ? 1U : 0U;
     ctx->has_audio     = (ctx->num_aframes > 0) ? 1U : 0U;
-    ctx->limited_range = 1U; /* VP9 WebM uses BT.709 limited range */
+    ctx->limited_range = 1U; /* Default: BT.709 limited range */
+    if (ctx->num_vframes > 0) {
+        /* Inspect first VP9 keyframe uncompressed header for exact ITU color matrix & range */
+        const uint8_t *kf_pkt = ctx->file_data + ctx->vframes[0].offset;
+        size_t kf_sz = ctx->vframes[0].size;
+        struct hvr_vp9_superframe sf;
+        if (hvr_vp9_split(kf_pkt, kf_sz, &sf) == 0 && sf.count > 0) {
+            kf_pkt += sf.frames[0].offset;
+            kf_sz   = sf.frames[0].size;
+        }
+        struct hvr_vp9_keyframe kf;
+        if (hvr_vp9_keyframe(kf_pkt, kf_sz, &kf) == 0) {
+            if (kf.colorspace == 1U) {
+                ctx->limited_range = kf.full_range ? 0U : 3U; /* BT.601 full / limited */
+            } else {
+                ctx->limited_range = kf.full_range ? 2U : 1U; /* BT.709 full / limited */
+            }
+        }
+    }
     ctx->src_w         = (vid_w > 0) ? vid_w : 1920U;
     ctx->src_h         = (vid_h > 0) ? vid_h : 1080U;
 

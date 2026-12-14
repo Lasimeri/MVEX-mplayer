@@ -54,6 +54,13 @@ knc_sys_munmap:
     syscall
     ret
 
+.globl knc_sys_madvise
+.type knc_sys_madvise, @function
+knc_sys_madvise:
+    movl $28, %eax             /* SYS_madvise */
+    syscall
+    ret
+
 .globl knc_sys_nanosleep
 .type knc_sys_nanosleep, @function
 knc_sys_nanosleep:

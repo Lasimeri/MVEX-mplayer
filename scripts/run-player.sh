@@ -12,8 +12,15 @@ if ! phi run sh -c 'pidof mvex-mplayer-knc >/dev/null 2>&1'; then
     phi run sh -c "$KNC_REMOTE >/tmp/mvex-mplayer/knc.log 2>&1 </dev/null & sleep 0.4"
 fi
 
+cleanup_knc() {
+    "$ROOT/ui/target/release/mvex-mplayer-ui" --shutdown-card >/dev/null 2>&1 || true
+    sleep 0.3
+    phi run sh -c 'p=$(pidof mvex-mplayer-knc 2>/dev/null || true); [ -n "$p" ] && kill -TERM $p 2>/dev/null || true' >/dev/null 2>&1 || true
+}
+trap cleanup_knc EXIT INT TERM
+
 export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-1}"
 export DISPLAY="${DISPLAY:-:0}"
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/1000}"
 
-exec "$ROOT/ui/target/release/mvex-mplayer-ui" "$@"
+"$ROOT/ui/target/release/mvex-mplayer-ui" "$@"
