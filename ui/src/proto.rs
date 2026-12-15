@@ -180,6 +180,7 @@ pub fn fmt_name(fmt: u32) -> &'static str {
         6 => "BMP",
         7 => "PPM (P6)",
         8 => "WebM (VP9 + Opus CELT)",
+        9 => "MKV (HEVC + Opus/DTS)",
         _ => "None",
     }
 }

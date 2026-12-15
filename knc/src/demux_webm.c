@@ -64,10 +64,16 @@ static uint32_t ebml_read_f32_or_f64_as_u32_rate(const uint8_t *b, uint64_t pos,
 
 static void parse_track_entry(const uint8_t *d, uint64_t start, uint64_t end,
                               uint32_t *vid_trk, uint32_t *aud_trk,
+                              uint32_t *vid_codec, uint32_t *aud_codec,
                               uint32_t *vid_w, uint32_t *vid_h,
+                              uint64_t *vid_def_dur_ns,
+                              const uint8_t **vid_extra, uint32_t *vid_extra_sz,
                               uint32_t *aud_rate, uint32_t *aud_ch) {
     uint32_t tnum = 0, ttype = 0, pw = 0, ph = 0, sr = 48000, ch = 2;
-    int is_vp9 = 0, is_opus = 0;
+    uint32_t vc = MVEX_VCODEC_NONE, ac = MVEX_ACODEC_NONE;
+    uint64_t def_dur = 0;
+    const uint8_t *cpriv = (const uint8_t *)0;
+    uint32_t cpriv_sz = 0;
     uint64_t pos = start;
     while (pos < end) {
         uint64_t id  = ebml_read_vint(d, end, &pos, 0);
@@ -77,9 +83,16 @@ static void parse_track_entry(const uint8_t *d, uint64_t start, uint64_t end,
             tnum = (uint32_t)ebml_read_uint(d, pos, len);
         } else if (id == 0x83) {
             ttype = (uint32_t)ebml_read_uint(d, pos, len);
+        } else if (id == 0x23E383ULL) { /* DefaultDuration (ns) */
+            def_dur = ebml_read_uint(d, pos, len);
+        } else if (id == 0x63A2ULL) { /* CodecPrivate */
+            cpriv = d + pos;
+            cpriv_sz = (uint32_t)len;
         } else if (id == 0x86) { /* CodecID */
-            if (len >= 5 && knc_memcmp(d + pos, "V_VP9", 5) == 0) is_vp9 = 1;
-            if (len >= 6 && knc_memcmp(d + pos, "A_OPUS", 6) == 0) is_opus = 1;
+            if (len >= 5 && knc_memcmp(d + pos, "V_VP9", 5) == 0) vc = MVEX_VCODEC_VP9;
+            else if (len >= 16 && knc_memcmp(d + pos, "V_MPEGH/ISO/HEVC", 16) == 0) vc = MVEX_VCODEC_HEVC;
+            else if (len >= 6 && knc_memcmp(d + pos, "A_OPUS", 6) == 0) ac = MVEX_ACODEC_OPUS;
+            else if (len >= 5 && knc_memcmp(d + pos, "A_DTS", 5) == 0) ac = MVEX_ACODEC_DTS;
         } else if (id == 0xE0) { /* Video */
             uint64_t vp = pos, vend = pos + len;
             while (vp < vend) {
@@ -103,15 +116,34 @@ static void parse_track_entry(const uint8_t *d, uint64_t start, uint64_t end,
         }
         pos += len;
     }
-    if (ttype == 1 && is_vp9 && tnum > 0) {
+    if (ttype == 1 && vc != MVEX_VCODEC_NONE && tnum > 0) {
         *vid_trk = tnum;
+        *vid_codec = vc;
         if (pw > 0) *vid_w = pw;
         if (ph > 0) *vid_h = ph;
-    } else if (ttype == 2 && is_opus && tnum > 0) {
+        if (def_dur > 0) *vid_def_dur_ns = def_dur;
+        if (cpriv && cpriv_sz > 0) { *vid_extra = cpriv; *vid_extra_sz = cpriv_sz; }
+    } else if (ttype == 2 && ac != MVEX_ACODEC_NONE && tnum > 0) {
         *aud_trk = tnum;
+        *aud_codec = ac;
         *aud_rate = sr;
         *aud_ch   = ch;
     }
+}
+
+static uint32_t hevc_packet_is_irap(const uint8_t *p, uint64_t plen, uint32_t len_bytes) {
+    if (len_bytes < 1 || len_bytes > 4) len_bytes = 4;
+    uint64_t off = 0;
+    while (off + len_bytes + 2 <= plen) {
+        uint32_t nsz = 0;
+        for (uint32_t i = 0; i < len_bytes; i++) nsz = (nsz << 8) | p[off + i];
+        off += len_bytes;
+        if (nsz == 0 || off + nsz > plen) break;
+        uint32_t ntype = (p[off] >> 1) & 0x3FU;
+        if (ntype >= 16U && ntype <= 21U) return 1U; /* BLA / IDR / CRA */
+        off += nsz;
+    }
+    return 0U;
 }
 
 int mvex_webm_parse(struct mvex_media_ctx *ctx) {
@@ -123,7 +155,12 @@ int mvex_webm_parse(struct mvex_media_ctx *ctx) {
 
     uint64_t tc_scale_ns = 1000000ULL; /* default 1 ms per tick */
     uint32_t vid_trk = 0, aud_trk = 0;
+    uint32_t vid_codec = MVEX_VCODEC_NONE, aud_codec = MVEX_ACODEC_NONE;
     uint32_t vid_w = 0, vid_h = 0, aud_rate = 48000, aud_ch = 2;
+    uint64_t vid_def_dur_ns = 0;
+    const uint8_t *vid_extra = (const uint8_t *)0;
+    uint32_t vid_extra_sz = 0;
+    uint32_t hevc_nal_len_bytes = 4U;
 
     /* Allocate generous frame/packet/GOP index arrays in GDDR5 VRAM */
     ctx->cap_vframes = 262144U;
@@ -166,7 +203,12 @@ int mvex_webm_parse(struct mvex_media_ctx *ctx) {
                 if (tp + tlen > tend) break;
                 if (tid == 0xAEULL) {
                     parse_track_entry(d, tp, tp + tlen,
-                                      &vid_trk, &aud_trk, &vid_w, &vid_h, &aud_rate, &aud_ch);
+                                      &vid_trk, &aud_trk, &vid_codec, &aud_codec,
+                                      &vid_w, &vid_h, &vid_def_dur_ns,
+                                      &vid_extra, &vid_extra_sz, &aud_rate, &aud_ch);
+                    if (vid_codec == MVEX_VCODEC_HEVC && vid_extra && vid_extra_sz >= 22) {
+                        hevc_nal_len_bytes = (uint32_t)(vid_extra[21] & 3U) + 1U;
+                    }
                 }
                 tp += tlen;
             }
@@ -209,10 +251,15 @@ int mvex_webm_parse(struct mvex_media_ctx *ctx) {
 
                             if (trk == vid_trk && plen > 0 && ctx->num_vframes < ctx->cap_vframes) {
                                 uint32_t is_key = ((flags & 0x80U) != 0) ? 1U : 0U;
-                                /* Also verify VP9 bitstream keyframe bit if SimpleBlock key flag unset */
                                 const uint8_t *vp = d + bp;
-                                if ((vp[0] & 0xC0U) == 0x80U && !((vp[0] >> 3) & 1U) && (((vp[0] >> 2) & 1U) == 0)) {
-                                    is_key = 1U;
+                                if (vid_codec == MVEX_VCODEC_VP9) {
+                                    if ((vp[0] & 0xC0U) == 0x80U && !((vp[0] >> 3) & 1U) && (((vp[0] >> 2) & 1U) == 0)) {
+                                        is_key = 1U;
+                                    }
+                                } else if (vid_codec == MVEX_VCODEC_HEVC) {
+                                    if (hevc_packet_is_irap(vp, plen, hevc_nal_len_bytes)) {
+                                        is_key = 1U;
+                                    }
                                 }
                                 uint32_t fidx = ctx->num_vframes++;
                                 ctx->vframes[fidx].offset = bp;
@@ -252,11 +299,17 @@ int mvex_webm_parse(struct mvex_media_ctx *ctx) {
 
     if (ctx->num_vframes == 0 && ctx->num_aframes == 0) return -1;
 
-    ctx->fmt           = MVEX_FMT_WEBM;
-    ctx->has_video     = (ctx->num_vframes > 0) ? 1U : 0U;
-    ctx->has_audio     = (ctx->num_aframes > 0) ? 1U : 0U;
-    ctx->limited_range = 1U; /* Default: BT.709 limited range */
-    if (ctx->num_vframes > 0) {
+    ctx->vcodec           = vid_codec;
+    ctx->acodec           = aud_codec;
+    ctx->bit_depth        = 8U;
+    ctx->v_extradata      = vid_extra;
+    ctx->v_extradata_size = vid_extra_sz;
+    ctx->fmt              = (vid_codec == MVEX_VCODEC_HEVC || aud_codec == MVEX_ACODEC_DTS)
+                                ? MVEX_FMT_MKV : MVEX_FMT_WEBM;
+    ctx->has_video        = (ctx->num_vframes > 0) ? 1U : 0U;
+    ctx->has_audio        = (ctx->num_aframes > 0) ? 1U : 0U;
+    ctx->limited_range    = 1U; /* Default: BT.709 limited range */
+    if (ctx->num_vframes > 0 && vid_codec == MVEX_VCODEC_VP9) {
         /* Inspect first VP9 keyframe uncompressed header for exact ITU color matrix & range */
         const uint8_t *kf_pkt = ctx->file_data + ctx->vframes[0].offset;
         size_t kf_sz = ctx->vframes[0].size;
@@ -277,28 +330,53 @@ int mvex_webm_parse(struct mvex_media_ctx *ctx) {
     ctx->src_w         = (vid_w > 0) ? vid_w : 1920U;
     ctx->src_h         = (vid_h > 0) ? vid_h : 1080U;
 
-    /* Derive exact FPS from frame PTS delta (handles 60 fps / 30 fps / 24 fps cleanly) */
+    /* Derive exact rational FPS from DefaultDuration or frame PTS span (handles 60, 59.94, 30, 24) */
     ctx->fps_num = 60U;
     ctx->fps_den = 1U;
-    if (ctx->num_vframes >= 60U) {
+    if (vid_def_dur_ns >= 8000000ULL && vid_def_dur_ns <= 100000000ULL) {
+        if (vid_def_dur_ns >= 16675000ULL && vid_def_dur_ns <= 16692000ULL) {
+            ctx->fps_num = 60000U; ctx->fps_den = 1001U;
+        } else if (vid_def_dur_ns >= 16658000ULL && vid_def_dur_ns <= 16674999ULL) {
+            ctx->fps_num = 60U; ctx->fps_den = 1U;
+        } else {
+            ctx->fps_num = (uint32_t)((1000000000000ULL + vid_def_dur_ns / 2ULL) / vid_def_dur_ns);
+            ctx->fps_den = 1000U;
+        }
+    } else if (ctx->num_vframes >= 60U) {
         uint64_t span_ms = (uint64_t)ctx->vframes[ctx->num_vframes - 1U].pts_ms -
                            (uint64_t)ctx->vframes[0].pts_ms;
         if (span_ms > 0) {
-            uint64_t est_fps = ((uint64_t)(ctx->num_vframes - 1U) * 1000ULL + span_ms / 2ULL) / span_ms;
-            if (est_fps >= 10ULL && est_fps <= 120ULL) {
-                ctx->fps_num = (uint32_t)est_fps;
-                ctx->fps_den = 1U;
+            uint64_t fps_x1000 = ((uint64_t)(ctx->num_vframes - 1U) * 1000000ULL + span_ms / 2ULL) / span_ms;
+            if (fps_x1000 >= 59900ULL && fps_x1000 <= 59970ULL) {
+                ctx->fps_num = 60000U; ctx->fps_den = 1001U;
+            } else if (fps_x1000 >= 59971ULL && fps_x1000 <= 60050ULL) {
+                ctx->fps_num = 60U; ctx->fps_den = 1U;
+            } else if (fps_x1000 >= 10000ULL && fps_x1000 <= 120000ULL) {
+                ctx->fps_num = (uint32_t)fps_x1000;
+                ctx->fps_den = 1000U;
             }
         }
     }
 
     if (ctx->has_audio) {
-        ctx->audio_rate         = (aud_rate > 0) ? aud_rate : 48000U;
-        ctx->audio_ch           = (aud_ch > 0) ? aud_ch : 2U;
-        ctx->audio_bits         = 32U;
-        ctx->total_audio_frames = (uint64_t)ctx->num_aframes * 960ULL; /* 20ms CELT @ 48 kHz */
+        ctx->audio_rate = (aud_rate > 0) ? aud_rate : 48000U;
+        ctx->audio_ch   = (aud_ch > 0) ? aud_ch : 2U;
+        ctx->audio_bits = 32U;
+        if (aud_codec == MVEX_ACODEC_DTS) {
+            ctx->total_audio_frames = (uint64_t)ctx->num_aframes * 512ULL; /* 512 samples/frame @ 48 kHz */
+        } else {
+            ctx->total_audio_frames = (uint64_t)ctx->num_aframes * 960ULL; /* 20ms CELT @ 48 kHz */
+        }
     }
 
-    knc_strncpy_z(ctx->desc, "WebM VP9 + Opus-CELT (60-Core Multi-GOP KNC 512-bit MVEX)", sizeof(ctx->desc));
+    if (vid_codec == MVEX_VCODEC_HEVC) {
+        if (aud_codec == MVEX_ACODEC_DTS) {
+            knc_strncpy_z(ctx->desc, "MKV HEVC + DTS Core (512-bit KNC MVEX Multi-GOP)", sizeof(ctx->desc));
+        } else {
+            knc_strncpy_z(ctx->desc, "MKV HEVC + Opus-CELT (512-bit KNC MVEX Multi-GOP)", sizeof(ctx->desc));
+        }
+    } else {
+        knc_strncpy_z(ctx->desc, "WebM VP9 + Opus-CELT (60-Core Multi-GOP KNC 512-bit MVEX)", sizeof(ctx->desc));
+    }
     return 0;
 }

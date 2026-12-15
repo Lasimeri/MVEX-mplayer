@@ -635,11 +635,11 @@ int mvex_vp9_init(struct mvex_media_ctx *ctx) {
     size_t grid_bytes = (size_t)mw * mh * sizeof(struct hvr_vp9_motion_cell);
     uint64_t ctx_bytes = (uint64_t)sizeof(struct vp9_gop_ctx) + 2ULL * (uint64_t)grid_bytes + 9ULL * (uint64_t)fb;
 
-    /* Probe live free normal-page GDDR5 via SYS_sysinfo so we NEVER OOM other KNC residents */
+    /* Probe live free normal-page GDDR5 via SYS_sysinfo AND strictly enforce <= 4 GiB VRAM ceiling */
     uint64_t free_ram    = knc_free_gddr5_bytes();
     uint64_t used_vram   = knc_vram_used_bytes();
-    uint64_t cap_12g     = (11ULL << 30) + (256ULL << 20);
-    uint64_t budget_rem  = (used_vram < cap_12g) ? (cap_12g - used_vram) : 0ULL;
+    uint64_t cap_vram    = MVEX_VRAM_BUDGET_BYTES - (128ULL << 20); /* reserve 128 MiB for post-init buffers */
+    uint64_t budget_rem  = (used_vram < cap_vram) ? (cap_vram - used_vram) : 0ULL;
     uint64_t os_headroom = 384ULL << 20;
     uint64_t free_rem    = (free_ram > os_headroom) ? (free_ram - os_headroom) : (96ULL << 20);
     uint64_t avail_total = (free_ram > 0ULL && free_rem < budget_rem) ? free_rem : budget_rem;

@@ -464,19 +464,21 @@ static int alloc_video_vram_buffers(struct mvex_media_ctx *ctx) {
     ctx->pad_h = (ctx->src_h + 15U) & ~15U;
     size_t psize = (size_t)ctx->pad_w * ctx->pad_h;
 
-    ctx->y_plane     = (uint8_t *)knc_vram_alloc_media(psize + 64U);
-    ctx->u_plane     = (uint8_t *)knc_vram_alloc_media(psize + 64U);
-    ctx->v_plane     = (uint8_t *)knc_vram_alloc_media(psize + 64U);
+    if (ctx->fmt != MVEX_FMT_MKV) {
+        ctx->y_plane = (uint8_t *)knc_vram_alloc_media(psize + 64U);
+        ctx->u_plane = (uint8_t *)knc_vram_alloc_media(psize + 64U);
+        ctx->v_plane = (uint8_t *)knc_vram_alloc_media(psize + 64U);
+        if (!ctx->y_plane || !ctx->u_plane || !ctx->v_plane) return -1;
+    }
     ctx->rgba_native = (uint32_t *)knc_vram_alloc_media(psize * 4U + 64U);
     ctx->rgba_fx     = (uint32_t *)knc_vram_alloc_media(psize * 4U + 64U);
     ctx->rgba_scaled = (uint32_t *)knc_vram_alloc_media(3840ULL * 2160ULL * 4ULL);
-    if (!ctx->y_plane || !ctx->u_plane || !ctx->v_plane ||
-        !ctx->rgba_native || !ctx->rgba_fx || !ctx->rgba_scaled) {
+    if (!ctx->rgba_native || !ctx->rgba_fx || !ctx->rgba_scaled) {
         return -1;
     }
 
-    /* Allocate up to 2 GiB GDDR5 RGBA frame cache for non-WebM (WebM has its own 6 GiB YUV420 ring!) */
-    if (ctx->fmt != MVEX_FMT_WEBM) {
+    /* Allocate up to 2 GiB GDDR5 RGBA frame cache for non-WebM/MKV (VP9 & HEVC own dedicated pools!) */
+    if (ctx->fmt != MVEX_FMT_WEBM && ctx->fmt != MVEX_FMT_MKV) {
         uint64_t frame_bytes = (uint64_t)psize * 4ULL;
         uint32_t cap = (uint32_t)((2ULL << 30) / (frame_bytes > 0 ? frame_bytes : 1ULL));
         if (cap > ctx->num_vframes) cap = ctx->num_vframes;
@@ -504,9 +506,19 @@ int mvex_media_open(struct mvex_media_ctx *ctx, uint8_t *file_data, uint64_t fil
         file_data[2] == 0xDF && file_data[3] == 0xA3) {
         rc = mvex_webm_parse(ctx);
         if (rc == 0) {
-            if (ctx->has_video && mvex_vp9_init(ctx) != 0) rc = -3;
+            if (ctx->has_video) {
+                if (ctx->vcodec == MVEX_VCODEC_HEVC) {
+                    if (mvex_hevc_init(ctx) != 0) rc = -3;
+                } else {
+                    if (mvex_vp9_init(ctx) != 0) rc = -3;
+                }
+            }
             if (rc == 0 && ctx->has_audio) {
-                mvex_opus_celt_reset();
+                if (ctx->acodec == MVEX_ACODEC_DTS) {
+                    mvex_dts_reset();
+                } else {
+                    mvex_opus_celt_reset();
+                }
             }
         }
     } else if (fourcc_eq(file_data, "RIFF") && fourcc_eq(file_data + 8, "AVI ")) {
@@ -557,6 +569,9 @@ int mvex_decode_video_frame(struct mvex_media_ctx *ctx, uint32_t frame_idx,
     if (!ctx->has_video || frame_idx >= ctx->num_vframes) return -1;
     if (ctx->fmt == MVEX_FMT_WEBM) {
         return mvex_vp9_get_rgba(ctx, frame_idx, fx, out_mvex_ops, (uint32_t *)0);
+    }
+    if (ctx->fmt == MVEX_FMT_MKV) {
+        return mvex_hevc_get_rgba(ctx, frame_idx, fx, out_mvex_ops, (uint32_t *)0);
     }
     const struct mvex_chunk_ref *ref = &ctx->vframes[frame_idx];
     const uint8_t *src = ctx->file_data + ref->offset;

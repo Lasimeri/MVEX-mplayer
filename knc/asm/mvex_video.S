@@ -501,32 +501,24 @@ mvex_yuv420_row_to_rgba:
     ret
 
 /*
- * void mvex_yuv420_row_to_rgba_bilinear(
- *     const uint8_t *y_row,  [rdi]
- *     const uint8_t *u_pri,  [rsi]
- *     const uint8_t *u_sec,  [rdx]
- *     const uint8_t *v_pri,  [rcx]
- *     const uint8_t *v_sec,  [r8]
- *     uint32_t *dst_rgba,    [r9]
- *     uint32_t width,        [8(%rsp)]  (multiple of 32)
- *     const struct mvex_video_fx_vec *fx [16(%rsp)]
- * )
+ * Parameterized 512-bit KNC MVEX 2D Centered [3/4, 1/4] x [3/4, 1/4] Bilinear
+ * YUV420 (8-bit {uint8} or 10-bit {uint16}) -> RGBA8888 (GDDR5 or direct PCIe vmovnrngoaps).
+ *   is_10bit = 0: uint8  (step_y=32, step_uv=16, load {uint8})
+ *   is_10bit = 1: uint16 (step_y=64, step_uv=32, load {uint16} + exact *0.25 scale -> 0..255.75!)
+ *   is_nt    = 0: vmovdqa32 store to GDDR5
+ *   is_nt    = 1: vmovnrngoaps non-temporal streaming store straight to PCIe /dev/phihost + fence
  *
- * Pure 512-bit KNC MVEX 2D centered [3/4, 1/4] x [3/4, 1/4] bilinear chroma upsampler
- * + BT.709/BT.601 color matrix + FX + hardware vlog2ps/vexp223ps gamma.
- *   - Sliding 6-ZMM chroma window (U_prev/cur/next, V_prev/cur/next): ZERO unaligned loads!
- *   - Exact power-of-two linear form: cur + 0.25 * (neighbor - cur)
- *   - valignd $15 / valignd $1 neighbor shifts + %k3 (0xAAAA) masked vpermd interleave
- *   - ZERO stack spills inside hot loop, ZERO x87!
+ * ZERO stack spills inside hot loop, ZERO x87, ZERO unaligned loads!
  */
-.globl mvex_yuv420_row_to_rgba_bilinear
-.type mvex_yuv420_row_to_rgba_bilinear, @function
-mvex_yuv420_row_to_rgba_bilinear:
-    movl 8(%rsp), %r11d                  /* width */
+.macro MVEX_YUV420_BILINEAR_KERNEL name, is_10bit, is_nt
+.globl \name
+.type \name, @function
+\name:
+    movl 8(%rsp), %r11d                  /* width (multiple of 32) */
     movq 16(%rsp), %r10                  /* fx */
     shrl $5, %r11d                       /* iters = width / 32 */
     testl %r11d, %r11d
-    jz .Ly420b_done
+    jz .Ldone_\name
 
     /* Persistent constants in ZMM16..ZMM31 */
     vbroadcastss 0(%r10), %zmm16         /* y_bias */
@@ -538,7 +530,7 @@ mvex_yuv420_row_to_rgba_bilinear:
     vbroadcastss 24(%r10), %zmm22        /* brightness */
     vbroadcastss 28(%r10), %zmm23        /* contrast */
     vbroadcastss 32(%r10), %zmm24        /* saturation */
-    vbroadcastss .Lv_0_25(%rip), %zmm25  /* 0.25 exact power-of-two blend weight */
+    vbroadcastss .Lv_0_25(%rip), %zmm25  /* 0.25 exact power-of-two weight (& 10->8 scale!) */
     vbroadcastss .Lv_128(%rip), %zmm26
     vbroadcastss .Lv_zero(%rip), %zmm27
     vbroadcastss .Lv_255(%rip), %zmm28
@@ -551,75 +543,114 @@ mvex_yuv420_row_to_rgba_bilinear:
     movl 40(%r10), %eax                  /* do_gamma flag in %eax */
 
     /* Prolog: load chunk 0 U_cur (zmm11) & V_cur (zmm14), vertical blend + center + sat */
-    vmovaps 0(%rsi){uint8}, %zmm11       /* u_pri[0..15] */
-    vmovaps 0(%rdx){uint8}, %zmm0        /* u_sec[0..15] */
+.if \is_10bit
+    vmovaps 0(%rsi){uint16}, %zmm11
+    vmovaps 0(%rdx){uint16}, %zmm0
+    vmulps %zmm25, %zmm11, %zmm11        /* 10-bit -> exact 0..255.75 */
+    vmulps %zmm25, %zmm0, %zmm0
+.else
+    vmovaps 0(%rsi){uint8}, %zmm11
+    vmovaps 0(%rdx){uint8}, %zmm0
+.endif
     vsubps %zmm11, %zmm0, %zmm0
     vfmadd231ps %zmm25, %zmm0, %zmm11    /* u_pri + 0.25*(u_sec - u_pri) */
     vsubps %zmm26, %zmm11, %zmm11
     vmulps %zmm24, %zmm11, %zmm11
 
-    vmovaps 0(%rcx){uint8}, %zmm14       /* v_pri[0..15] */
-    vmovaps 0(%r8){uint8}, %zmm1         /* v_sec[0..15] */
+.if \is_10bit
+    vmovaps 0(%rcx){uint16}, %zmm14
+    vmovaps 0(%r8){uint16}, %zmm1
+    vmulps %zmm25, %zmm14, %zmm14
+    vmulps %zmm25, %zmm1, %zmm1
+.else
+    vmovaps 0(%rcx){uint8}, %zmm14
+    vmovaps 0(%r8){uint8}, %zmm1
+.endif
     vsubps %zmm14, %zmm1, %zmm1
     vfmadd231ps %zmm25, %zmm1, %zmm14
     vsubps %zmm26, %zmm14, %zmm14
     vmulps %zmm24, %zmm14, %zmm14
 
+.if \is_10bit
+    addq $32, %rsi
+    addq $32, %rdx
+    addq $32, %rcx
+    addq $32, %r8
+.else
     addq $16, %rsi
     addq $16, %rdx
     addq $16, %rcx
     addq $16, %r8
+.endif
 
     /* Clamp left border: U_prev = broadcast(U_cur[0]), V_prev = broadcast(V_cur[0]) */
     vmovdqa32 .Lv_all0(%rip), %zmm0
     vpermd %zmm11, %zmm0, %zmm10
     vpermd %zmm14, %zmm0, %zmm13
 
-.Ly420b_loop:
+.Lloop_\name:
     cmpl $1, %r11d
-    je .Ly420b_last_uv
+    je .Llast_\name
 
     /* Load & vertically filter next 16 chroma samples into U_next (zmm12), V_next (zmm15) */
+.if \is_10bit
+    vmovaps 0(%rsi){uint16}, %zmm12
+    vmovaps 0(%rdx){uint16}, %zmm0
+    vmulps %zmm25, %zmm12, %zmm12
+    vmulps %zmm25, %zmm0, %zmm0
+.else
     vmovaps 0(%rsi){uint8}, %zmm12
     vmovaps 0(%rdx){uint8}, %zmm0
+.endif
     vsubps %zmm12, %zmm0, %zmm0
     vfmadd231ps %zmm25, %zmm0, %zmm12
     vsubps %zmm26, %zmm12, %zmm12
     vmulps %zmm24, %zmm12, %zmm12
 
+.if \is_10bit
+    vmovaps 0(%rcx){uint16}, %zmm15
+    vmovaps 0(%r8){uint16}, %zmm1
+    vmulps %zmm25, %zmm15, %zmm15
+    vmulps %zmm25, %zmm1, %zmm1
+.else
     vmovaps 0(%rcx){uint8}, %zmm15
     vmovaps 0(%r8){uint8}, %zmm1
+.endif
     vsubps %zmm15, %zmm1, %zmm1
     vfmadd231ps %zmm25, %zmm1, %zmm15
     vsubps %zmm26, %zmm15, %zmm15
     vmulps %zmm24, %zmm15, %zmm15
 
+.if \is_10bit
+    addq $32, %rsi
+    addq $32, %rdx
+    addq $32, %rcx
+    addq $32, %r8
+.else
     addq $16, %rsi
     addq $16, %rdx
     addq $16, %rcx
     addq $16, %r8
-    jmp .Ly420b_hfilter
+.endif
+    jmp .Lhfilt_\name
 
-.Ly420b_last_uv:
-    /* Clamp right border: U_next = broadcast(U_cur[15]), V_next = broadcast(V_cur[15]) */
+.Llast_\name:
     vmovdqa32 .Lv_all15(%rip), %zmm0
     vpermd %zmm11, %zmm0, %zmm12
     vpermd %zmm14, %zmm0, %zmm15
 
-.Ly420b_hfilter:
-    /* Horizontal [3/4, 1/4] filter for U: U_even (zmm6), U_odd (zmm7) */
-    valignd $15, %zmm10, %zmm11, %zmm0   /* U_left  = [U[-1], U[0]..U[14]] */
-    valignd $1,  %zmm11, %zmm12, %zmm1   /* U_right = [U[1]..U[15], U[16]] */
+.Lhfilt_\name:
+    valignd $15, %zmm10, %zmm11, %zmm0
+    valignd $1,  %zmm11, %zmm12, %zmm1
     vsubps %zmm11, %zmm0, %zmm0
     vmovaps %zmm11, %zmm6
-    vfmadd231ps %zmm25, %zmm0, %zmm6     /* U_even = U_cur + 0.25*(U_left - U_cur) */
+    vfmadd231ps %zmm25, %zmm0, %zmm6     /* U_even */
     vsubps %zmm11, %zmm1, %zmm1
     vmovaps %zmm11, %zmm7
-    vfmadd231ps %zmm25, %zmm1, %zmm7     /* U_odd  = U_cur + 0.25*(U_right - U_cur) */
+    vfmadd231ps %zmm25, %zmm1, %zmm7     /* U_odd */
 
-    /* Horizontal [3/4, 1/4] filter for V: V_even (zmm8), V_odd (zmm9) */
-    valignd $15, %zmm13, %zmm14, %zmm0   /* V_left */
-    valignd $1,  %zmm14, %zmm15, %zmm1   /* V_right */
+    valignd $15, %zmm13, %zmm14, %zmm0
+    valignd $1,  %zmm14, %zmm15, %zmm1
     vsubps %zmm14, %zmm0, %zmm0
     vmovaps %zmm14, %zmm8
     vfmadd231ps %zmm25, %zmm0, %zmm8     /* V_even */
@@ -627,12 +658,17 @@ mvex_yuv420_row_to_rgba_bilinear:
     vmovaps %zmm14, %zmm9
     vfmadd231ps %zmm25, %zmm1, %zmm9     /* V_odd */
 
-    /* ==== FIRST 16 PIXELS (interleaved [E0,O0..E7,O7] via %k3 masked vpermd) ==== */
-    vmovaps 0(%rdi){uint8}, %zmm0        /* Y[0..15] */
+    /* ==== FIRST 16 PIXELS ==== */
+.if \is_10bit
+    vmovaps 0(%rdi){uint16}, %zmm0
+    vmulps %zmm25, %zmm0, %zmm0
+.else
+    vmovaps 0(%rdi){uint8}, %zmm0
+.endif
     vpermd %zmm6, %zmm30, %zmm1
-    vpermd %zmm7, %zmm30, %zmm1 {%k3}    /* U[0..15] */
+    vpermd %zmm7, %zmm30, %zmm1 {%k3}
     vpermd %zmm8, %zmm30, %zmm2
-    vpermd %zmm9, %zmm30, %zmm2 {%k3}    /* V[0..15] */
+    vpermd %zmm9, %zmm30, %zmm2 {%k3}
 
     vaddps %zmm16, %zmm0, %zmm0
     vmulps %zmm17, %zmm0, %zmm0
@@ -641,12 +677,12 @@ mvex_yuv420_row_to_rgba_bilinear:
     vfmadd231ps %zmm23, %zmm3, %zmm0
     vaddps %zmm22, %zmm0, %zmm0
 
-    vmovaps %zmm0, %zmm3                 /* R */
+    vmovaps %zmm0, %zmm3
     vfmadd231ps %zmm18, %zmm2, %zmm3
-    vmovaps %zmm0, %zmm4                 /* G */
+    vmovaps %zmm0, %zmm4
     vfmadd231ps %zmm19, %zmm1, %zmm4
     vfmadd231ps %zmm20, %zmm2, %zmm4
-    vmovaps %zmm0, %zmm5                 /* B */
+    vmovaps %zmm0, %zmm5
     vfmadd231ps %zmm21, %zmm1, %zmm5
 
     vgmaxps %zmm27, %zmm3, %zmm3
@@ -657,83 +693,7 @@ mvex_yuv420_row_to_rgba_bilinear:
     vgminps %zmm28, %zmm5, %zmm5
 
     testl %eax, %eax
-    jz .Ly420b_pack0
-    vbroadcastss 36(%r10), %zmm0         /* gamma */
-    vbroadcastss .Lv_inv255(%rip), %zmm1
-    vbroadcastss .Lv_eps(%rip), %zmm2
-    vmulps %zmm1, %zmm3, %zmm3
-    vgmaxps %zmm2, %zmm3, %zmm3
-    vlog2ps %zmm3, %zmm3
-    vmulps %zmm0, %zmm3, %zmm3
-    vmulps %zmm1, %zmm4, %zmm4
-    vgmaxps %zmm2, %zmm4, %zmm4
-    vlog2ps %zmm4, %zmm4
-    vmulps %zmm0, %zmm4, %zmm4
-    vmulps %zmm1, %zmm5, %zmm5
-    vgmaxps %zmm2, %zmm5, %zmm5
-    vlog2ps %zmm5, %zmm5
-    vmulps %zmm0, %zmm5, %zmm5
-    vbroadcastss .Lv_2p24(%rip), %zmm1
-    vmulps %zmm1, %zmm3, %zmm3
-    vcvtfxpntps2dq $0, %zmm3, %zmm3
-    vexp223ps %zmm3, %zmm3
-    vmulps %zmm28, %zmm3, %zmm3
-    vmulps %zmm1, %zmm4, %zmm4
-    vcvtfxpntps2dq $0, %zmm4, %zmm4
-    vexp223ps %zmm4, %zmm4
-    vmulps %zmm28, %zmm4, %zmm4
-    vmulps %zmm1, %zmm5, %zmm5
-    vcvtfxpntps2dq $0, %zmm5, %zmm5
-    vexp223ps %zmm5, %zmm5
-    vmulps %zmm28, %zmm5, %zmm5
-    vgmaxps %zmm27, %zmm3, %zmm3
-    vgminps %zmm28, %zmm3, %zmm3
-    vgmaxps %zmm27, %zmm4, %zmm4
-    vgminps %zmm28, %zmm4, %zmm4
-    vgmaxps %zmm27, %zmm5, %zmm5
-    vgminps %zmm28, %zmm5, %zmm5
-.Ly420b_pack0:
-    vcvtfxpntps2dq $0, %zmm3, %zmm3
-    vcvtfxpntps2dq $0, %zmm4, %zmm4
-    vcvtfxpntps2dq $0, %zmm5, %zmm5
-    vpslld $8, %zmm4, %zmm4
-    vpslld $16, %zmm5, %zmm5
-    vpord %zmm4, %zmm3, %zmm3
-    vpord %zmm5, %zmm3, %zmm3
-    vpord %zmm29, %zmm3, %zmm3
-    vmovdqa32 %zmm3, 0(%r9)
-
-    /* ==== SECOND 16 PIXELS (interleaved [E8,O8..E15,O15]) ==== */
-    vmovaps 16(%rdi){uint8}, %zmm0       /* Y[16..31] */
-    vpermd %zmm6, %zmm31, %zmm1
-    vpermd %zmm7, %zmm31, %zmm1 {%k3}    /* U[16..31] */
-    vpermd %zmm8, %zmm31, %zmm2
-    vpermd %zmm9, %zmm31, %zmm2 {%k3}    /* V[16..31] */
-
-    vaddps %zmm16, %zmm0, %zmm0
-    vmulps %zmm17, %zmm0, %zmm0
-    vsubps %zmm26, %zmm0, %zmm3
-    vmovaps %zmm26, %zmm0
-    vfmadd231ps %zmm23, %zmm3, %zmm0
-    vaddps %zmm22, %zmm0, %zmm0
-
-    vmovaps %zmm0, %zmm3                 /* R */
-    vfmadd231ps %zmm18, %zmm2, %zmm3
-    vmovaps %zmm0, %zmm4                 /* G */
-    vfmadd231ps %zmm19, %zmm1, %zmm4
-    vfmadd231ps %zmm20, %zmm2, %zmm4
-    vmovaps %zmm0, %zmm5                 /* B */
-    vfmadd231ps %zmm21, %zmm1, %zmm5
-
-    vgmaxps %zmm27, %zmm3, %zmm3
-    vgminps %zmm28, %zmm3, %zmm3
-    vgmaxps %zmm27, %zmm4, %zmm4
-    vgminps %zmm28, %zmm4, %zmm4
-    vgmaxps %zmm27, %zmm5, %zmm5
-    vgminps %zmm28, %zmm5, %zmm5
-
-    testl %eax, %eax
-    jz .Ly420b_pack1
+    jz .Lpack0_\name
     vbroadcastss 36(%r10), %zmm0
     vbroadcastss .Lv_inv255(%rip), %zmm1
     vbroadcastss .Lv_eps(%rip), %zmm2
@@ -768,7 +728,7 @@ mvex_yuv420_row_to_rgba_bilinear:
     vgminps %zmm28, %zmm4, %zmm4
     vgmaxps %zmm27, %zmm5, %zmm5
     vgminps %zmm28, %zmm5, %zmm5
-.Ly420b_pack1:
+.Lpack0_\name:
     vcvtfxpntps2dq $0, %zmm3, %zmm3
     vcvtfxpntps2dq $0, %zmm4, %zmm4
     vcvtfxpntps2dq $0, %zmm5, %zmm5
@@ -777,7 +737,96 @@ mvex_yuv420_row_to_rgba_bilinear:
     vpord %zmm4, %zmm3, %zmm3
     vpord %zmm5, %zmm3, %zmm3
     vpord %zmm29, %zmm3, %zmm3
+.if \is_nt
+    vmovnrngoaps %zmm3, 0(%r9)
+.else
+    vmovdqa32 %zmm3, 0(%r9)
+.endif
+
+    /* ==== SECOND 16 PIXELS ==== */
+.if \is_10bit
+    vmovaps 32(%rdi){uint16}, %zmm0
+    vmulps %zmm25, %zmm0, %zmm0
+.else
+    vmovaps 16(%rdi){uint8}, %zmm0
+.endif
+    vpermd %zmm6, %zmm31, %zmm1
+    vpermd %zmm7, %zmm31, %zmm1 {%k3}
+    vpermd %zmm8, %zmm31, %zmm2
+    vpermd %zmm9, %zmm31, %zmm2 {%k3}
+
+    vaddps %zmm16, %zmm0, %zmm0
+    vmulps %zmm17, %zmm0, %zmm0
+    vsubps %zmm26, %zmm0, %zmm3
+    vmovaps %zmm26, %zmm0
+    vfmadd231ps %zmm23, %zmm3, %zmm0
+    vaddps %zmm22, %zmm0, %zmm0
+
+    vmovaps %zmm0, %zmm3
+    vfmadd231ps %zmm18, %zmm2, %zmm3
+    vmovaps %zmm0, %zmm4
+    vfmadd231ps %zmm19, %zmm1, %zmm4
+    vfmadd231ps %zmm20, %zmm2, %zmm4
+    vmovaps %zmm0, %zmm5
+    vfmadd231ps %zmm21, %zmm1, %zmm5
+
+    vgmaxps %zmm27, %zmm3, %zmm3
+    vgminps %zmm28, %zmm3, %zmm3
+    vgmaxps %zmm27, %zmm4, %zmm4
+    vgminps %zmm28, %zmm4, %zmm4
+    vgmaxps %zmm27, %zmm5, %zmm5
+    vgminps %zmm28, %zmm5, %zmm5
+
+    testl %eax, %eax
+    jz .Lpack1_\name
+    vbroadcastss 36(%r10), %zmm0
+    vbroadcastss .Lv_inv255(%rip), %zmm1
+    vbroadcastss .Lv_eps(%rip), %zmm2
+    vmulps %zmm1, %zmm3, %zmm3
+    vgmaxps %zmm2, %zmm3, %zmm3
+    vlog2ps %zmm3, %zmm3
+    vmulps %zmm0, %zmm3, %zmm3
+    vmulps %zmm1, %zmm4, %zmm4
+    vgmaxps %zmm2, %zmm4, %zmm4
+    vlog2ps %zmm4, %zmm4
+    vmulps %zmm0, %zmm4, %zmm4
+    vmulps %zmm1, %zmm5, %zmm5
+    vgmaxps %zmm2, %zmm5, %zmm5
+    vlog2ps %zmm5, %zmm5
+    vmulps %zmm0, %zmm5, %zmm5
+    vbroadcastss .Lv_2p24(%rip), %zmm1
+    vmulps %zmm1, %zmm3, %zmm3
+    vcvtfxpntps2dq $0, %zmm3, %zmm3
+    vexp223ps %zmm3, %zmm3
+    vmulps %zmm28, %zmm3, %zmm3
+    vmulps %zmm1, %zmm4, %zmm4
+    vcvtfxpntps2dq $0, %zmm4, %zmm4
+    vexp223ps %zmm4, %zmm4
+    vmulps %zmm28, %zmm4, %zmm4
+    vmulps %zmm1, %zmm5, %zmm5
+    vcvtfxpntps2dq $0, %zmm5, %zmm5
+    vexp223ps %zmm5, %zmm5
+    vmulps %zmm28, %zmm5, %zmm5
+    vgmaxps %zmm27, %zmm3, %zmm3
+    vgminps %zmm28, %zmm3, %zmm3
+    vgmaxps %zmm27, %zmm4, %zmm4
+    vgminps %zmm28, %zmm4, %zmm4
+    vgmaxps %zmm27, %zmm5, %zmm5
+    vgminps %zmm28, %zmm5, %zmm5
+.Lpack1_\name:
+    vcvtfxpntps2dq $0, %zmm3, %zmm3
+    vcvtfxpntps2dq $0, %zmm4, %zmm4
+    vcvtfxpntps2dq $0, %zmm5, %zmm5
+    vpslld $8, %zmm4, %zmm4
+    vpslld $16, %zmm5, %zmm5
+    vpord %zmm4, %zmm3, %zmm3
+    vpord %zmm5, %zmm3, %zmm3
+    vpord %zmm29, %zmm3, %zmm3
+.if \is_nt
+    vmovnrngoaps %zmm3, 64(%r9)
+.else
     vmovdqa32 %zmm3, 64(%r9)
+.endif
 
     /* Slide ZMM chroma window forward */
     vmovaps %zmm11, %zmm10
@@ -785,12 +834,25 @@ mvex_yuv420_row_to_rgba_bilinear:
     vmovaps %zmm14, %zmm13
     vmovaps %zmm15, %zmm14
 
+.if \is_10bit
+    addq $64, %rdi
+.else
     addq $32, %rdi
+.endif
     addq $128, %r9
     decl %r11d
-    jnz .Ly420b_loop
-.Ly420b_done:
+    jnz .Lloop_\name
+.if \is_nt
+    lock addl $0, -4(%rsp)
+.endif
+.Ldone_\name:
     ret
+.endm
+
+MVEX_YUV420_BILINEAR_KERNEL mvex_yuv420_row_to_rgba_bilinear,       0, 0
+MVEX_YUV420_BILINEAR_KERNEL mvex_yuv420_row_to_rgba_bilinear_nt,    0, 1
+MVEX_YUV420_BILINEAR_KERNEL mvex_yuv420p10_row_to_rgba_bilinear,    1, 0
+MVEX_YUV420_BILINEAR_KERNEL mvex_yuv420p10_row_to_rgba_bilinear_nt, 1, 1
 
 /*
  * void mvex_bilinear_scale_row(const uint32_t *src, uint32_t src_w, uint32_t src_h,

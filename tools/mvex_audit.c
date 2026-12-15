@@ -77,9 +77,9 @@ static size_t decode_knc_insn(const uint8_t *c, size_t rem, int *kind) {
         uint8_t op   = c[i + 4];
         size_t pos = i + 5;
         pos += decode_modrm(c + pos, rem - pos, 1);
-        /* MVEX instructions with imm8: map 0F3A (mmmm==3), or map 0F op 0xC2 (vcmpps/pd),
-         * or map 0F op 0x72/0x73 (vpslld/vpsrld/vpsrad imm8), or map 0F38? No, 0F3A has imm8! */
-        if (mmmm == 3 || (mmmm == 1 && (op == 0xC2 || op == 0x72 || op == 0x73))) {
+        /* MVEX instructions with imm8: map 0F3A (mmmm==3), map 0F op 0xC2 (vcmpps/pd),
+         * map 0F op 0x70 (vpshufd imm8), or map 0F op 0x72/0x73 (vpslld/vpsrld/vpsrad imm8) */
+        if (mmmm == 3 || (mmmm == 1 && (op == 0xC2 || op == 0x70 || op == 0x72 || op == 0x73))) {
             if (pos < rem) pos++;
         }
         return pos <= rem ? pos : rem;

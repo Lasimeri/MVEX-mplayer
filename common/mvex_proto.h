@@ -44,7 +44,7 @@
 #define MVEX_AUDIO_OUT_RATE   48000U
 #define MVEX_AUDIO_OUT_CH     2U
 
-#define MVEX_VRAM_BUDGET_BYTES (12ULL << 30)        /* 12 GiB GDDR5 authorized */
+#define MVEX_VRAM_BUDGET_BYTES (4ULL << 30)         /* Hard 4.0 GiB GDDR5 VRAM cap */
 
 /* Commands: Host -> KNC */
 enum mvex_cmd_kind {
@@ -71,7 +71,8 @@ enum mvex_media_fmt {
     MVEX_FMT_JPEG      = 5,
     MVEX_FMT_BMP       = 6,
     MVEX_FMT_PPM       = 7,
-    MVEX_FMT_WEBM      = 8
+    MVEX_FMT_WEBM      = 8,
+    MVEX_FMT_MKV       = 9
 };
 
 /* Player playback state reported by KNC */

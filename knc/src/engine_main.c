@@ -107,7 +107,11 @@ static void format_buffer_status(volatile char *dst, size_t cap,
                                  uint32_t ready, uint32_t target, uint32_t total_cached) {
     char buf[128];
     char *p = buf, *end = buf + sizeof(buf);
-    p = append_str(p, end, "Buffering GDDR5 (48 KNC VP9 cores): ");
+    if (g_media.fmt == MVEX_FMT_MKV) {
+        p = append_str(p, end, "Buffering GDDR5 (48 KNC HEVC cores): ");
+    } else {
+        p = append_str(p, end, "Buffering GDDR5 (48 KNC VP9 cores): ");
+    }
     p = append_u64(p, end, ready);
     p = append_str(p, end, "/");
     p = append_u64(p, end, target);
@@ -118,14 +122,52 @@ static void format_buffer_status(volatile char *dst, size_t cap,
 }
 
 static uint32_t compute_preroll_target(const struct mvex_media_ctx *m, uint32_t from_frame) {
-    if (m->fmt != MVEX_FMT_WEBM || !m->has_video || from_frame >= m->num_vframes) return 0U;
+    if (!m->has_video || from_frame >= m->num_vframes) return 0U;
     uint32_t rem = m->num_vframes - from_frame;
+    if (m->fmt == MVEX_FMT_MKV) {
+        /* Staggered 24-team triangle warms up all teams while GOP 0 finishes (~10s):
+         * waiting for GOP 0 + 4 frames (~34f) locks steady-state 4K60 with zero pool overflow! */
+        uint32_t gop_len = 30U;
+        for (uint32_t g = 0; g < m->num_gops; g++) {
+            if (from_frame >= m->gops[g].start_frame && from_frame < m->gops[g].end_frame) {
+                gop_len = m->gops[g].end_frame - from_frame;
+                break;
+            }
+        }
+        uint32_t want = gop_len + 4U;
+        uint32_t slots = mvex_hevc_ring_slots();
+        if (slots > 0U && want > slots / 2U) want = slots / 2U;
+        if (want < 16U) want = 16U;
+        if (want > rem) want = rem;
+        return want;
+    }
+    if (m->fmt != MVEX_FMT_WEBM) return 0U;
     uint32_t slots = mvex_vp9_ring_slots();
     uint32_t want = 210U; /* 3.50s contiguous pre-roll: leaves <=94 GOP-0 frames (<3.9s @ 24 FPS < 5.07s) -> 0 skips! */
     if (slots > 0U && want > slots / 2U) want = slots / 2U;
     if (want < 16U) want = 16U;
     if (want > rem) want = rem;
     return want;
+}
+
+static uint32_t async_vid_contiguous_ready(const struct mvex_media_ctx *m, uint32_t from_f, uint32_t max_c) {
+    if (m->fmt == MVEX_FMT_MKV)  return mvex_hevc_contiguous_ready(from_f, max_c);
+    if (m->fmt == MVEX_FMT_WEBM) return mvex_vp9_contiguous_ready(from_f, max_c);
+    return max_c;
+}
+static uint32_t async_vid_cached_frames(const struct mvex_media_ctx *m) {
+    if (m->fmt == MVEX_FMT_MKV)  return mvex_hevc_cached_frames();
+    if (m->fmt == MVEX_FMT_WEBM) return mvex_vp9_cached_frames();
+    return m->cache_count;
+}
+static int async_vid_is_ready(const struct mvex_media_ctx *m, uint32_t f) {
+    if (m->fmt == MVEX_FMT_MKV)  return mvex_hevc_is_ready(f);
+    if (m->fmt == MVEX_FMT_WEBM) return mvex_vp9_is_ready(f);
+    return 1;
+}
+static void async_vid_set_playhead(struct mvex_media_ctx *m, uint32_t f) {
+    if (m->fmt == MVEX_FMT_MKV)       mvex_hevc_set_playhead(m, f);
+    else if (m->fmt == MVEX_FMT_WEBM) mvex_vp9_set_playhead(m, f);
 }
 
 static uint64_t hash_fx_params(const struct mvex_params *p) {
@@ -273,6 +315,48 @@ static int render_and_stage_video(volatile struct mvex_shm_hdr *hdr, uint8_t *sh
     uint64_t f_ops = 0, f_idct = 0;
     uint32_t actual_frame = frame_idx;
 
+    /* Direct-to-PCIe NT 4K fast path for MKV HEVC (saves 99.6 MiB GDDR5/PCIe bounce per frame!) */
+    uint32_t req_w = (g_params.target_w + 15U) & ~15U;
+    uint32_t req_h = g_params.target_h;
+    int need_scale = (req_w >= 64U && req_h >= 64U && req_w <= 3840U && req_h <= 2160U &&
+                      (req_w != g_media.src_w || req_h != g_media.src_h));
+    if (g_media.fmt == MVEX_FMT_MKV && g_params.fx_mode == MVEX_FX_NONE && !need_scale) {
+        uint64_t next_seq     = hdr->video_latest_seq + 1ULL;
+        uint32_t slot_idx     = (uint32_t)(next_seq % MVEX_VIDEO_SLOTS);
+        uint8_t *slot_ptr     = shm_base + MVEX_OFF_VIDEO_RING + (uint64_t)slot_idx * MVEX_VIDEO_SLOT_SIZE;
+        uint32_t stride_px    = (g_media.src_w + 31U) & ~31U;
+        uint32_t stride_bytes = stride_px * 4U;
+        uint64_t payload_b    = (uint64_t)stride_bytes * (uint64_t)g_media.src_h;
+        if (payload_b + MVEX_VIDEO_HDR_SIZE <= MVEX_VIDEO_SLOT_SIZE) {
+            uint32_t crc = 0U;
+            int r = mvex_hevc_stage_rgba_direct_nt(
+                &g_media, frame_idx, &g_vfx,
+                (uint32_t *)(slot_ptr + MVEX_VIDEO_HDR_SIZE), stride_px,
+                &f_ops, &actual_frame, &crc);
+            if (r != 0) return 0;
+            if (!force_publish && last_pub_frame && *last_pub_frame == (int64_t)actual_frame) {
+                return 0;
+            }
+            uint64_t decode_us = knc_now_us() - t0;
+            hdr->vram_cached_frames = mvex_hevc_cached_frames();
+            knc_memzero(&out_st->sh, sizeof(out_st->sh));
+            out_st->sh.seq            = next_seq;
+            out_st->sh.frame_idx      = actual_frame;
+            out_st->sh.pts_us         = pts_us;
+            out_st->sh.width          = g_media.src_w;
+            out_st->sh.height         = g_media.src_h;
+            out_st->sh.stride         = stride_bytes;
+            out_st->sh.crc32_mvex     = crc;
+            out_st->sh.decode_us      = decode_us;
+            out_st->sh.mvex_ops_frame = f_ops;
+            out_st->slot_idx          = slot_idx;
+            out_st->next_seq          = next_seq;
+            out_st->frame_idx         = actual_frame;
+            out_st->valid             = 1U;
+            return 1;
+        }
+    }
+
     /* Check GDDR5 lookahead frame cache first */
     uint32_t *native_src = g_media.rgba_native;
     if (g_media.fmt == MVEX_FMT_WEBM) {
@@ -280,6 +364,12 @@ static int render_and_stage_video(volatile struct mvex_shm_hdr *hdr, uint8_t *sh
         if (r != 0) return 0; /* async VP9 worker still decoding; never stall main loop! */
         if (!force_publish && last_pub_frame && *last_pub_frame == (int64_t)actual_frame) {
             return 0; /* already displaying this exact decoded frame */
+        }
+    } else if (g_media.fmt == MVEX_FMT_MKV) {
+        int r = mvex_hevc_get_rgba(&g_media, frame_idx, &g_vfx, &f_ops, &actual_frame);
+        if (r != 0) return 0;
+        if (!force_publish && last_pub_frame && *last_pub_frame == (int64_t)actual_frame) {
+            return 0;
         }
     } else if (g_media.cache_cap > 0) {
         uint32_t cslot = frame_idx % g_media.cache_cap;
@@ -302,9 +392,7 @@ static int render_and_stage_video(volatile struct mvex_shm_hdr *hdr, uint8_t *sh
         }
     }
     hdr->mvex_idct_blocks_total += f_idct;
-    hdr->vram_cached_frames     = (g_media.fmt == MVEX_FMT_WEBM)
-                                      ? mvex_vp9_cached_frames()
-                                      : g_media.cache_count;
+    hdr->vram_cached_frames     = async_vid_cached_frames(&g_media);
 
     /* Optional 512-bit MVEX 3x3 spatial post-FX */
     uint32_t *post_src = native_src;
@@ -326,10 +414,7 @@ static int render_and_stage_video(volatile struct mvex_shm_hdr *hdr, uint8_t *sh
     uint32_t out_stride_px = g_media.pad_w;
     uint32_t *final_src = post_src;
 
-    uint32_t req_w = (g_params.target_w + 15U) & ~15U;
-    uint32_t req_h = g_params.target_h;
-    if (req_w >= 64U && req_h >= 64U && req_w <= 3840U && req_h <= 2160U &&
-        (req_w != g_media.src_w || req_h != g_media.src_h)) {
+    if (need_scale) {
         struct scale_job sj;
         sj.src           = post_src;
         sj.dst           = g_media.rgba_scaled;
@@ -421,7 +506,32 @@ static int pump_audio_block(volatile struct mvex_shm_hdr *hdr, uint8_t *shm_base
     uint32_t out_frames = AUD_CHUNK_FRAMES;
     uint64_t t0 = knc_now_us();
 
-    if (g_media.fmt == MVEX_FMT_WEBM && g_media.num_aframes > 0) {
+    if ((g_media.fmt == MVEX_FMT_WEBM || g_media.fmt == MVEX_FMT_MKV) &&
+        g_media.num_aframes > 0 && g_media.acodec == MVEX_ACODEC_DTS) {
+        /* Streaming on-card ETSI TS 102 114 DTS Core (512 stereo samples @ 48 kHz = 10.67 ms/pkt) */
+        uint32_t pkt_idx = (uint32_t)(src_idx / 512ULL);
+        if (pkt_idx >= g_media.num_aframes) {
+            if (g_params.loop_enable) {
+                *src_pos_q16 = 0;
+                pkt_idx = 0;
+                mvex_dts_reset();
+            } else {
+                return -1;
+            }
+        }
+        const struct mvex_chunk_ref *aref = &g_media.aframes[pkt_idx];
+        uint32_t got_f = 512U;
+        if (mvex_dts_decode_packet(g_media.file_data + aref->offset, aref->size,
+                                   g_aud_res_l, g_aud_res_r, &got_f) != 0 || got_f == 0U) {
+            knc_memzero(g_aud_res_l, 512U * sizeof(float));
+            knc_memzero(g_aud_res_r, 512U * sizeof(float));
+            got_f = 512U;
+        }
+        if (got_f > AUD_CHUNK_FRAMES) got_f = AUD_CHUNK_FRAMES;
+        out_frames = got_f & ~15U;
+        if (out_frames < 256U) out_frames = 512U;
+        *src_pos_q16 = ((uint64_t)(pkt_idx + 1U) * 512ULL) << 16;
+    } else if ((g_media.fmt == MVEX_FMT_WEBM || g_media.fmt == MVEX_FMT_MKV) && g_media.num_aframes > 0) {
         /* Streaming on-card RFC 6716 Opus-CELT (960 stereo samples @ 48 kHz = 20 ms/pkt) */
         uint32_t pkt_idx = (uint32_t)(src_idx / 960ULL);
         if (pkt_idx >= g_media.num_aframes) {
@@ -462,11 +572,13 @@ static int pump_audio_block(volatile struct mvex_shm_hdr *hdr, uint8_t *shm_base
     /* 512-bit MVEX 8-band parallel stereo EQ + master gain + vrsqrt23ps soft-clip -> int16 */
     mvex_audio_eq8_gain_clip(g_aud_res_l, g_aud_res_r, g_aud_out_i16, out_frames, &g_eq);
 
-    /* Build 256-sample mono window for 512-bit MVEX spectrum + VU meter (raw uint32 bit-copy, 0 scalar float!) */
+    /* Build 256-sample mono window for 512-bit MVEX spectrum + VU meter (safe for both 512 DTS & 960 Opus!) */
     uint32_t *mono_u32 = (uint32_t *)g_aud_mono256;
     const uint32_t *res_u32 = (const uint32_t *)g_aud_res_l;
+    uint32_t spec_stride = (out_frames >= 768U) ? 3U : (out_frames >> 8);
+    if (spec_stride == 0U) spec_stride = 1U;
     for (int i = 0; i < 256; i++) {
-        mono_u32[i] = res_u32[(uint32_t)i * 3U];
+        mono_u32[i] = res_u32[(uint32_t)i * spec_stride];
     }
     uint16_t spec_tmp[64] __attribute__((aligned(64)));
     int32_t  vu_tmp[2]    __attribute__((aligned(64)));
@@ -480,9 +592,11 @@ static int pump_audio_block(volatile struct mvex_shm_hdr *hdr, uint8_t *shm_base
     hdr->vu_peak_r_milli = vu_tmp[0];
     hdr->vu_rms_l_milli  = vu_tmp[1];
     hdr->vu_rms_r_milli  = vu_tmp[1];
+    uint32_t wave_stride = (out_frames >= 960U) ? 14U : ((out_frames >> 7) * 2U);
+    if (wave_stride < 2U) wave_stride = 2U;
     for (int i = 0; i < 128; i++) {
-        hdr->waveform_l[i] = g_aud_out_i16[i * 14];
-        hdr->waveform_r[i] = g_aud_out_i16[i * 14 + 1];
+        hdr->waveform_l[i] = g_aud_out_i16[(uint32_t)i * wave_stride];
+        hdr->waveform_r[i] = g_aud_out_i16[(uint32_t)i * wave_stride + 1U];
     }
 
     /* Stream int16 stereo PCM into PCIe audio ring via vmovnrngoaps! */
@@ -502,7 +616,7 @@ static int pump_audio_block(volatile struct mvex_shm_hdr *hdr, uint8_t *shm_base
     hdr->last_audio_us            = dt;
     hdr->cur_audio_sample         = *src_pos_q16 >> 16;
     hdr->mvex_audio_samples_total += out_frames;
-    hdr->mvex_vec_ops_total       += (g_media.fmt == MVEX_FMT_WEBM) ? 58000ULL : 4800ULL;
+    hdr->mvex_vec_ops_total       += (g_media.fmt == MVEX_FMT_WEBM || g_media.fmt == MVEX_FMT_MKV) ? 58000ULL : 4800ULL;
     __atomic_store_n(&hdr->audio_write_byte, wbyte + chunk_bytes, __ATOMIC_RELEASE);
     return 1;
 }
@@ -526,7 +640,22 @@ static void prefill_audio_for_play(volatile struct mvex_shm_hdr *hdr, uint8_t *s
     if (s >= g_media.total_audio_frames) s = 0ULL;
 
     uint64_t aligned_us = target_us;
-    if (g_media.fmt == MVEX_FMT_WEBM && g_media.num_aframes > 0) {
+    if ((g_media.fmt == MVEX_FMT_WEBM || g_media.fmt == MVEX_FMT_MKV) &&
+        g_media.num_aframes > 0 && g_media.acodec == MVEX_ACODEC_DTS) {
+        uint32_t pkt_idx = (uint32_t)(s / 512ULL);
+        if (pkt_idx >= g_media.num_aframes) pkt_idx = 0U;
+        mvex_dts_reset();
+        /* Warm up 512-tap QMF + ADPCM history across 4 prior packets (~42.7 ms) */
+        uint32_t pre_start = (pkt_idx >= 4U) ? (pkt_idx - 4U) : 0U;
+        for (uint32_t p = pre_start; p < pkt_idx; p++) {
+            const struct mvex_chunk_ref *aref = &g_media.aframes[p];
+            uint32_t dummy_f = 512U;
+            mvex_dts_decode_packet(g_media.file_data + aref->offset, aref->size,
+                                   g_aud_res_l, g_aud_res_r, &dummy_f);
+        }
+        *aud_pos_q16 = ((uint64_t)pkt_idx * 512ULL) << 16;
+        aligned_us   = ((uint64_t)pkt_idx * 512ULL * 1000000ULL) / MVEX_AUDIO_OUT_RATE;
+    } else if ((g_media.fmt == MVEX_FMT_WEBM || g_media.fmt == MVEX_FMT_MKV) && g_media.num_aframes > 0) {
         uint32_t pkt_idx = (uint32_t)(s / 960ULL);
         if (pkt_idx >= g_media.num_aframes) pkt_idx = 0U;
         mvex_opus_celt_reset();
@@ -553,8 +682,8 @@ static void prefill_audio_for_play(volatile struct mvex_shm_hdr *hdr, uint8_t *s
     async->dac_seen_first    = 0U;
     async->active            = 1U;
 
-    /* Pre-fill 120 ms (6 Opus packets = 23,040 B) so cpal NEVER hits 0 on playback start/seek! */
-    for (int k = 0; k < 8; k++) {
+    /* Pre-fill 120 ms (6 Opus pkts or 12 DTS pkts = 23,040 B) so cpal NEVER hits 0 on start/seek! */
+    for (int k = 0; k < 16; k++) {
         if (pump_audio_block(hdr, shm_base, aud_pos_q16, MVEX_AUD_PREFILL_BYTES) <= 0) break;
     }
     async->dac_anchor_knc_us = knc_now_us();
@@ -624,14 +753,19 @@ int knc_main(int argc, char **argv) {
         knc_log_str("[MVEX-mplayer-KNC] ERROR: Opus-CELT perm table init failed\n");
         return 1;
     }
+    if (mvex_dts_init() != 0) {
+        knc_log_str("[MVEX-mplayer-KNC] ERROR: DTS Core init failed\n");
+        return 1;
+    }
 
-    /* 2. Spawn 24 MVEX presentation threads (cores 1..12) + 48 async VP9 team threads (cores 13..60) */
+    /* 2. Spawn 24 MVEX presentation threads (cores 1..12) + 48 VP9 + 96 HEVC team threads (cores 13..60) */
     if (knc_pool_init(24U) != 0) {
         knc_log_str("[MVEX-mplayer-KNC] WARNING: partial worker pool init\n");
     }
     mvex_vp9_boot_workers();
+    mvex_hevc_boot_workers();
     knc_log_str("[MVEX-mplayer-KNC] Worker threads online: ");
-    knc_log_u64((uint64_t)knc_pool_num_workers() + 48ULL);
+    knc_log_u64((uint64_t)knc_pool_num_workers() + 96ULL);
     knc_log_nl();
 
     /* 3. Map PCIe shared memory window /dev/phihost [1024, 1280) MiB */
@@ -655,13 +789,13 @@ int knc_main(int argc, char **argv) {
     knc_memzero((void *)hdr, sizeof(*hdr));
     hdr->version           = MVEX_PROTO_VERSION;
     hdr->card_pid          = (uint32_t)knc_sys_getpid();
-    hdr->active_threads    = knc_pool_num_workers() + 48U;
+    hdr->active_threads    = knc_pool_num_workers() + 96U;
     hdr->isa_x87_count     = 0;
     hdr->isa_illegal_count = 0;
     hdr->vram_budget_bytes = MVEX_VRAM_BUDGET_BYTES;
     hdr->vram_used_bytes   = knc_vram_used_bytes();
     hdr->play_state        = MVEX_STATE_IDLE;
-    knc_strncpy_z((char *)hdr->status_text, "KNC 7120A READY (512-bit MVEX | 0 x87 | 12 GiB GDDR5)", sizeof(hdr->status_text));
+    knc_strncpy_z((char *)hdr->status_text, "KNC 7120A READY (512-bit MVEX | 0 x87 | <=4 GiB GDDR5)", sizeof(hdr->status_text));
 
     /* Default params */
     struct mvex_params def_p;
@@ -704,11 +838,11 @@ int knc_main(int argc, char **argv) {
     for (;;) {
         hdr->card_heartbeat++;
         hdr->vram_used_bytes = knc_vram_used_bytes();
-        if (g_media.fmt == MVEX_FMT_WEBM) {
+        if (g_media.fmt == MVEX_FMT_WEBM || g_media.fmt == MVEX_FMT_MKV) {
             uint64_t cnow = knc_now_us();
             if (cnow - cache_poll_us >= 250000ULL) {
                 cache_poll_us = cnow;
-                hdr->vram_cached_frames = mvex_vp9_cached_frames();
+                hdr->vram_cached_frames = async_vid_cached_frames(&g_media);
             }
         }
 
@@ -729,13 +863,14 @@ int knc_main(int argc, char **argv) {
                 state = MVEX_STATE_LOADING;
                 hdr->play_state = state;
                 mvex_vp9_stop();
+                mvex_hevc_stop();
                 knc_vram_reset_media();
                 knc_memzero(&g_media, sizeof(g_media));
                 last_pub_frame = -1;
                 staged.valid = 0U;
                 hdr->vram_cached_frames = 0;
                 load_total = a0;
-                if (load_total == 0 || load_total > (6ULL << 30)) {
+                if (load_total == 0 || load_total > (2ULL << 30)) {
                     rc = -1;
                 } else {
                     load_buf = (uint8_t *)knc_vram_alloc_media((size_t)load_total + 64U);
@@ -791,10 +926,13 @@ int knc_main(int argc, char **argv) {
                         state = MVEX_STATE_READY;
                         hdr->play_state = state;
 
-                        /* Launch all 16 background VP9 GOP cores + 4-tile leader immediately! */
+                        /* Launch background 48-core multi-GOP decoder teams immediately! */
                         if (g_media.fmt == MVEX_FMT_WEBM && g_media.has_video) {
                             mvex_vp9_start(&g_media);
                             mvex_vp9_wait_frame(0U, 3000000ULL);
+                        } else if (g_media.fmt == MVEX_FMT_MKV && g_media.has_video) {
+                            mvex_hevc_start(&g_media);
+                            mvex_hevc_wait_frame(0U, 5000000ULL);
                         }
                         if (g_media.has_video) {
                             render_and_publish_video(hdr, shm, 0, 0, &last_pub_frame, 1);
@@ -802,8 +940,8 @@ int knc_main(int argc, char **argv) {
                             render_and_publish_viz(hdr, shm, 0, 0);
                         }
                         hdr->vram_used_bytes = knc_vram_used_bytes();
-                        if (g_media.fmt == MVEX_FMT_WEBM) {
-                            hdr->vram_cached_frames = mvex_vp9_cached_frames();
+                        if (g_media.fmt == MVEX_FMT_WEBM || g_media.fmt == MVEX_FMT_MKV) {
+                            hdr->vram_cached_frames = async_vid_cached_frames(&g_media);
                         }
                     } else {
                         state = MVEX_STATE_ERROR;
@@ -821,8 +959,8 @@ int knc_main(int argc, char **argv) {
                     }
                     staged.valid = 0U;
                     uint32_t want = (a0 == 1ULL) ? 0U : compute_preroll_target(&g_media, cur_frame);
-                    if (want > 0U && mvex_vp9_contiguous_ready(cur_frame, want) < want) {
-                        mvex_vp9_set_playhead(&g_media, cur_frame);
+                    if (want > 0U && async_vid_contiguous_ready(&g_media, cur_frame, want) < want) {
+                        async_vid_set_playhead(&g_media, cur_frame);
                         state = MVEX_STATE_BUFFERING;
                         hdr->play_state = state;
                     } else {
@@ -874,11 +1012,11 @@ int knc_main(int argc, char **argv) {
                         uint64_t f = (target_ms * g_media.fps_num) / ((uint64_t)g_media.fps_den * 1000ULL);
                         if (f >= g_media.num_vframes) f = g_media.num_vframes - 1U;
                         cur_frame = (uint32_t)f;
-                        if (g_media.fmt == MVEX_FMT_WEBM) {
-                            mvex_vp9_set_playhead(&g_media, cur_frame);
+                        if (g_media.fmt == MVEX_FMT_WEBM || g_media.fmt == MVEX_FMT_MKV) {
+                            async_vid_set_playhead(&g_media, cur_frame);
                             uint32_t want = compute_preroll_target(&g_media, cur_frame);
                             if (was_playing && want > 0U &&
-                                mvex_vp9_contiguous_ready(cur_frame, want) < want) {
+                                async_vid_contiguous_ready(&g_media, cur_frame, want) < want) {
                                 need_buf = 1;
                             }
                         }
@@ -896,7 +1034,10 @@ int knc_main(int argc, char **argv) {
                         uint64_t s = (target_ms * g_media.audio_rate) / 1000ULL;
                         if (s >= g_media.total_audio_frames) s = g_media.total_audio_frames - 1ULL;
                         aud_pos_q16 = s << 16;
-                        if (g_media.fmt == MVEX_FMT_WEBM) mvex_opus_celt_reset();
+                        if (g_media.fmt == MVEX_FMT_WEBM || g_media.fmt == MVEX_FMT_MKV) {
+                            if (g_media.acodec == MVEX_ACODEC_DTS) mvex_dts_reset();
+                            else mvex_opus_celt_reset();
+                        }
                     }
                 }
             } else if (kind == MVEX_CMD_STEP_FRAME) {
@@ -909,8 +1050,8 @@ int knc_main(int argc, char **argv) {
                     play_base_us = pts_us;
                     staged.valid = 0U;
                     hdr->cur_pos_ms = pts_us / 1000ULL;
-                    if (g_media.fmt == MVEX_FMT_WEBM) {
-                        mvex_vp9_set_playhead(&g_media, cur_frame);
+                    if (g_media.fmt == MVEX_FMT_WEBM || g_media.fmt == MVEX_FMT_MKV) {
+                        async_vid_set_playhead(&g_media, cur_frame);
                     }
                     render_and_publish_video(hdr, shm, cur_frame, pts_us, &last_pub_frame, 1);
                 }
@@ -931,8 +1072,8 @@ int knc_main(int argc, char **argv) {
         /* 2. Active Pre-Buffering / Playback Tick */
         if (state == MVEX_STATE_BUFFERING) {
             uint32_t want  = compute_preroll_target(&g_media, cur_frame);
-            uint32_t ready = mvex_vp9_contiguous_ready(cur_frame, want);
-            uint32_t ctot  = mvex_vp9_cached_frames();
+            uint32_t ready = async_vid_contiguous_ready(&g_media, cur_frame, want);
+            uint32_t ctot  = async_vid_cached_frames(&g_media);
             hdr->vram_cached_frames = ctot;
             format_buffer_status(hdr->status_text, sizeof(hdr->status_text), ready, want, ctot);
             if (ready >= want) {
@@ -968,7 +1109,8 @@ int knc_main(int argc, char **argv) {
                     if (elapsed_us + 2500ULL >= due_us) defer_aud = 1;
                 }
                 if (!defer_aud) {
-                    for (int ap = 0; ap < 2; ap++) {
+                    int max_ap = (g_media.acodec == MVEX_ACODEC_DTS) ? 4 : 2;
+                    for (int ap = 0; ap < max_ap; ap++) {
                         int pr = pump_audio_block(hdr, shm, &aud_pos_q16, MVEX_AUD_TARGET_BYTES);
                         if (pr < 0) { aud_eof = 1; break; }
                         if (pr == 0) break;
@@ -992,6 +1134,9 @@ int knc_main(int argc, char **argv) {
                         staged.valid   = 0U;
                         target_f       = 0;
                         elapsed_us     = 0;
+                        if (g_media.fmt == MVEX_FMT_WEBM || g_media.fmt == MVEX_FMT_MKV) {
+                            async_vid_set_playhead(&g_media, 0U);
+                        }
                         prefill_audio_for_play(hdr, shm, 0ULL, &aud_pos_q16, &aud_sync);
                         hdr->play_state = MVEX_STATE_PLAYING;
                     } else {
@@ -1004,8 +1149,8 @@ int knc_main(int argc, char **argv) {
                 if (staged.valid && staged.frame_idx == (uint32_t)target_f) {
                     /* Quartz-exact < 5 us atomic flip of pre-staged SHM video slot! */
                     cur_frame = (uint32_t)target_f;
-                    if (g_media.fmt == MVEX_FMT_WEBM) {
-                        mvex_vp9_set_playhead(&g_media, cur_frame);
+                    if (g_media.fmt == MVEX_FMT_WEBM || g_media.fmt == MVEX_FMT_MKV) {
+                        async_vid_set_playhead(&g_media, cur_frame);
                     }
                     commit_staged_video_slot(hdr, shm, &staged, elapsed_us);
                     last_pub_frame = (int64_t)cur_frame;
@@ -1013,8 +1158,8 @@ int knc_main(int argc, char **argv) {
                 } else if ((uint32_t)target_f != cur_frame || last_pub_frame < (int64_t)target_f || hdr->video_latest_seq == 0) {
                     staged.valid = 0U;
                     cur_frame = (uint32_t)target_f;
-                    if (g_media.fmt == MVEX_FMT_WEBM) {
-                        mvex_vp9_set_playhead(&g_media, cur_frame);
+                    if (g_media.fmt == MVEX_FMT_WEBM || g_media.fmt == MVEX_FMT_MKV) {
+                        async_vid_set_playhead(&g_media, cur_frame);
                     }
                     if (render_and_publish_video(hdr, shm, cur_frame, elapsed_us, &last_pub_frame, 0)) {
                         fps_win_cnt++;
@@ -1025,7 +1170,7 @@ int knc_main(int argc, char **argv) {
                 if (!staged.valid && last_pub_frame >= 0) {
                     uint32_t next_f = (uint32_t)last_pub_frame + 1U;
                     if (next_f < g_media.num_vframes) {
-                        if (g_media.fmt != MVEX_FMT_WEBM || mvex_vp9_is_ready(next_f)) {
+                        if (async_vid_is_ready(&g_media, next_f)) {
                             uint64_t next_pts_us = ((uint64_t)next_f * fden * 1000000ULL) / fnum;
                             render_and_stage_video(hdr, shm, next_f, next_pts_us, &last_pub_frame, 0, &staged);
                         }
@@ -1089,6 +1234,7 @@ int knc_main(int argc, char **argv) {
 
     knc_log_str("[MVEX-mplayer-KNC] Shutting down cleanly.\n");
     hdr->card_ready = 0;
+    mvex_hevc_shutdown_workers();
     mvex_vp9_shutdown_workers();
     knc_pool_shutdown();
     knc_sys_munmap(shm, (size_t)MVEX_SHM_SIZE);

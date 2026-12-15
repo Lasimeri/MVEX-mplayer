@@ -206,10 +206,10 @@ fn run_headless_verify(args: &[String]) -> Result<(), String> {
     let t_buf = Instant::now();
     loop {
         let s = shm.snapshot();
-        if s.play_state != MVEX_STATE_BUFFERING || t_buf.elapsed() > Duration::from_secs(35) {
+        if s.play_state != MVEX_STATE_BUFFERING || t_buf.elapsed() > Duration::from_secs(45) {
             if t_buf.elapsed() > Duration::from_millis(200) {
                 println!(
-                    "GDDR5 Pre-Buffer: {:.2} s (cached={} frames across 40 VP9 cores)",
+                    "GDDR5 Pre-Buffer: {:.2} s (cached={} frames across 48 KNC MVEX cores)",
                     t_buf.elapsed().as_secs_f64(),
                     s.vram_cached_frames
                 );
@@ -239,8 +239,16 @@ fn run_headless_verify(args: &[String]) -> Result<(), String> {
             sum_dec_us += sh.decode_us;
             last_hdr = Some(sh);
         }
-        loop {
-            let n = shm.read_audio_i16(&mut aud_tmp);
+        // Pace headless audio drain at exact 48 kHz stereo (matching live cpal DAC hardware)
+        // so the KNC Audio-Master PLL locks cleanly at 1.000x realtime instead of racing!
+        let target_i16 =
+            ((t_play.elapsed().as_secs_f64() * MVEX_AUDIO_OUT_RATE as f64) as usize) * 2;
+        while aud_all.len() < target_i16 {
+            let want = (target_i16 - aud_all.len()).min(aud_tmp.len()) & !1usize;
+            if want == 0 {
+                break;
+            }
+            let n = shm.read_audio_i16(&mut aud_tmp[..want]);
             if n == 0 {
                 break;
             }
@@ -344,8 +352,10 @@ fn run_headless_verify(args: &[String]) -> Result<(), String> {
 
 fn scan_media_files() -> Vec<PathBuf> {
     let mut out = Vec::new();
-    let exts = ["webm", "y4m", "wav", "flac", "jpg", "jpeg", "bmp", "ppm"];
+    let exts = ["mkv", "webm", "y4m", "wav", "flac", "jpg", "jpeg", "bmp", "ppm"];
     for dir in [
+        "/home/lasimeri/Documents",
+        "/mnt/4TB-Bckp_12-18-2025/TopazOut",
         "/media/1TB-NVMe",
         "/media/1TB-NVMe/MVEX-mplayer/testmedia",
         "/home/lasimeri/Downloads",

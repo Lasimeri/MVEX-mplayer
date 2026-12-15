@@ -18,15 +18,32 @@ struct mvex_gop_span {
     uint32_t end_frame;
 };
 
+enum mvex_vcodec {
+    MVEX_VCODEC_NONE = 0,
+    MVEX_VCODEC_VP9  = 1,
+    MVEX_VCODEC_HEVC = 2
+};
+
+enum mvex_acodec {
+    MVEX_ACODEC_NONE = 0,
+    MVEX_ACODEC_OPUS = 1,
+    MVEX_ACODEC_DTS  = 2
+};
+
 struct mvex_media_ctx {
     /* Resident raw file stored in 12 GiB GDDR5 VRAM */
     uint8_t *file_data;
     uint64_t file_size;
 
     uint32_t fmt;               /* enum mvex_media_fmt */
+    uint32_t vcodec;            /* enum mvex_vcodec */
+    uint32_t acodec;            /* enum mvex_acodec */
+    uint32_t bit_depth;         /* 8 or 10 */
     uint32_t has_video;
     uint32_t has_audio;
-    uint32_t limited_range;     /* 0 = JPEG full range, 1 = BT.709 limited */
+    uint32_t limited_range;     /* 0=BT601 full, 1=BT709 lim, 2=BT709 full, 3=BT601 lim */
+    const uint8_t *v_extradata;
+    uint32_t       v_extradata_size;
 
     /* Video stream info */
     uint32_t src_w;
@@ -103,11 +120,38 @@ int      mvex_vp9_get_rgba(struct mvex_media_ctx *ctx, uint32_t frame_idx,
 uint32_t mvex_vp9_cached_frames(void);
 uint32_t mvex_vp9_ring_slots(void);
 
+/* 24 x 2-Core (4-Thread Pairing-B) Async HEVC Main & Main 10 Decoder (dec_mkv_hevc.c) */
+void     mvex_hevc_boot_workers(void);
+void     mvex_hevc_shutdown_workers(void);
+int      mvex_hevc_init(struct mvex_media_ctx *ctx);
+void     mvex_hevc_start(struct mvex_media_ctx *ctx);
+void     mvex_hevc_stop(void);
+void     mvex_hevc_set_playhead(struct mvex_media_ctx *ctx, uint32_t frame_idx);
+int      mvex_hevc_wait_frame(uint32_t frame_idx, uint64_t timeout_us);
+int      mvex_hevc_is_ready(uint32_t frame_idx);
+uint32_t mvex_hevc_contiguous_ready(uint32_t from_frame, uint32_t max_check);
+int      mvex_hevc_get_rgba(struct mvex_media_ctx *ctx, uint32_t frame_idx,
+                            const struct mvex_video_fx_vec *fx, uint64_t *out_mvex_ops,
+                            uint32_t *out_actual_frame);
+int      mvex_hevc_stage_rgba_direct_nt(struct mvex_media_ctx *ctx, uint32_t frame_idx,
+                                        const struct mvex_video_fx_vec *fx,
+                                        uint32_t *dst_pcie_rgba, uint32_t dst_stride_px,
+                                        uint64_t *out_mvex_ops, uint32_t *out_actual_frame,
+                                        uint32_t *out_crc32);
+uint32_t mvex_hevc_cached_frames(void);
+uint32_t mvex_hevc_ring_slots(void);
+
 /* From-scratch RFC 6716 Opus-CELT Fullband Stereo Decoder (dec_opus_celt.c) */
 int  mvex_opus_celt_init(void);
 void mvex_opus_celt_reset(void);
 int  mvex_opus_celt_decode_packet(const uint8_t *pkt, uint32_t len,
                                   float *out_l, float *out_r);
+
+/* From-scratch ETSI TS 102 114 DTS Coherent Acoustics Core Decoder (dec_dts.c) */
+int  mvex_dts_init(void);
+void mvex_dts_reset(void);
+int  mvex_dts_decode_packet(const uint8_t *pkt, uint32_t len,
+                            float *out_l, float *out_r, uint32_t *out_frames);
 
 /* Standalone Baseline JPEG / MJPEG decoder (dec_mjpeg.c) */
 int mvex_jpeg_probe(const uint8_t *data, size_t size, uint32_t *w, uint32_t *h);
